@@ -3,8 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { getConfig, logMessage } from "./config";
 
-const SWEEP_INTERVAL_MS = 5 * 60 * 1000; // Every 5 minutes
-const DEFAULT_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
+const SWEEP_INTERVAL_MS = 10 * 60 * 1000; // Every 10 minutes
+const DEFAULT_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours (allows long playlists & multi-hour videos)
 
 const globalForCleanup = globalThis as typeof globalThis & {
   __umdSweepStarted?: boolean;

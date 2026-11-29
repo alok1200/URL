@@ -14,9 +14,25 @@ import { logMessage } from "@/lib/config";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Respond cleanly to browser/download-manager HEAD probes without re-running yt-dlp
 export async function HEAD() {
   return new Response(null, { status: 200 });
+}
+
+function parsePlaylistItems(raw: unknown): number[] | undefined {
+  if (Array.isArray(raw)) {
+    const nums = raw
+      .map((v) => (typeof v === "number" ? v : Number.parseInt(String(v), 10)))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 5000);
+    return nums.length > 0 ? Array.from(new Set(nums)).sort((a, b) => a - b) : undefined;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const nums = raw
+      .split(",")
+      .map((s) => Number.parseInt(s.trim(), 10))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 5000);
+    return nums.length > 0 ? Array.from(new Set(nums)).sort((a, b) => a - b) : undefined;
+  }
+  return undefined;
 }
 
 function parseDownloadParams(input: {
@@ -24,6 +40,8 @@ function parseDownloadParams(input: {
   type: string;
   height?: string | number | null;
   audioBitrate?: string | null;
+  playlist?: boolean | string | null;
+  playlistItems?: unknown;
   id?: string | null;
   title?: string | null;
 }):
@@ -33,6 +51,8 @@ function parseDownloadParams(input: {
       type: "video" | "audio";
       height?: number;
       audioBitrate?: AudioBitrate;
+      playlist: boolean;
+      playlistItems?: number[];
       jobId: string;
       requestedTitle?: string;
     }
@@ -57,7 +77,12 @@ function parseDownloadParams(input: {
   }
 
   let height: number | undefined;
-  if (input.height !== undefined && input.height !== null && input.height !== "" && input.height !== "best") {
+  if (
+    input.height !== undefined &&
+    input.height !== null &&
+    input.height !== "" &&
+    input.height !== "best"
+  ) {
     const parsedHeight =
       typeof input.height === "number"
         ? input.height
@@ -67,6 +92,10 @@ function parseDownloadParams(input: {
     }
     height = parsedHeight;
   }
+
+  const playlist =
+    input.playlist === true || input.playlist === "true" || input.playlist === "1";
+  const playlistItems = parsePlaylistItems(input.playlistItems);
 
   const jobId =
     input.id?.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) ||
@@ -78,6 +107,8 @@ function parseDownloadParams(input: {
     type: typeParam,
     height,
     audioBitrate,
+    playlist,
+    playlistItems,
     jobId,
     requestedTitle: input.title ?? undefined,
   };
@@ -113,11 +144,6 @@ function streamFileResponse(params: {
   });
 }
 
-/**
- * POST /api/download
- * Prepares the media file on disk while SSE streams progress, then returns
- * a one-time downloadUrl for the browser's native download manager (no JS RAM buffering).
- */
 export async function POST(request: Request) {
   let body: Record<string, unknown>;
   try {
@@ -134,6 +160,8 @@ export async function POST(request: Request) {
         ? body.height
         : null,
     audioBitrate: typeof body.audioBitrate === "string" ? body.audioBitrate : null,
+    playlist: typeof body.playlist === "boolean" ? body.playlist : null,
+    playlistItems: body.playlistItems,
     id: typeof body.id === "string" ? body.id : null,
     title: typeof body.title === "string" ? body.title : null,
   });
@@ -173,6 +201,8 @@ export async function POST(request: Request) {
       type: parsed.type,
       height: parsed.height,
       audioBitrate: parsed.audioBitrate,
+      playlist: parsed.playlist,
+      playlistItems: parsed.playlistItems,
       jobId: parsed.jobId,
       tempDir,
       signal: request.signal,
@@ -217,11 +247,6 @@ export async function POST(request: Request) {
   }
 }
 
-/**
- * GET /api/download
- * - With ?job=<jobId>: streams a prepared file and deletes its temp folder immediately after.
- * - With ?url=<link>&type=video|audio&height=<optional>: downloads and streams directly.
- */
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const preparedJobId = searchParams.get("job")?.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
@@ -257,6 +282,8 @@ export async function GET(request: Request) {
     type: searchParams.get("type") ?? "video",
     height: searchParams.get("height"),
     audioBitrate: searchParams.get("audioBitrate"),
+    playlist: searchParams.get("playlist"),
+    playlistItems: searchParams.get("playlistItems"),
     id: searchParams.get("id"),
     title: searchParams.get("title"),
   });
@@ -304,6 +331,8 @@ export async function GET(request: Request) {
       type: parsed.type,
       height: parsed.height,
       audioBitrate: parsed.audioBitrate,
+      playlist: parsed.playlist,
+      playlistItems: parsed.playlistItems,
       jobId: parsed.jobId,
       tempDir,
       signal: request.signal,

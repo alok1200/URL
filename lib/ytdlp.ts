@@ -4,6 +4,8 @@ import path from "node:path";
 import { getConfig, logMessage } from "./config";
 import { discoverMediaFromWebpage } from "./fallback-extractor";
 import { getJobManager } from "./job-manager";
+import { sanitizeFilename } from "./sanitize";
+import { createZipFromFiles } from "./zip";
 
 export interface QualityOption {
   height: number;
@@ -11,16 +13,27 @@ export interface QualityOption {
   approxSizeBytes: number | null;
 }
 
+export interface PlaylistEntryItem {
+  index: number;
+  id: string;
+  title: string;
+  duration: number | null;
+  uploader: string | null;
+}
+
 export type AudioBitrate = "320" | "192" | "128" | "96";
 
 export interface MediaInfo {
   title: string;
+  playlistTitle?: string;
   thumbnail: string | null;
   duration: number | null;
   uploader: string | null;
   site: string;
   isPlaylist: boolean;
+  isStandalonePlaylist?: boolean;
   playlistCount?: number;
+  entries?: PlaylistEntryItem[];
   heights: number[];
   qualityOptions: QualityOption[];
   maxFilesizeMb: number;
@@ -40,6 +53,8 @@ interface SpawnOutput {
   stderr: string;
   code: number | null;
 }
+
+const STANDARD_PLAYLIST_HEIGHTS = [2160, 1440, 1080, 720, 480, 360];
 
 const NON_RETRYABLE_PATTERNS = [
   "drm",
@@ -118,14 +133,17 @@ function buildSpawnEnv(): NodeJS.ProcessEnv {
 
 /**
  * Runs a binary using spawn with an argument array (never a shell string).
+ * Uses an inactivity timer that resets whenever stdout/stderr output arrives,
+ * so multi-hour videos and huge playlists never time out while actively downloading.
  */
 function runBinary(
   binary: string,
   args: string[],
   options: {
-    timeoutMs: number;
+    inactivityTimeoutMs: number;
     signal?: AbortSignal;
     onLine?: (line: string) => void;
+    collectStdout?: boolean;
   },
 ): Promise<SpawnOutput> {
   return new Promise((resolve, reject) => {
@@ -135,6 +153,7 @@ function runBinary(
       env: buildSpawnEnv(),
     });
 
+    const collectStdout = options.collectStdout ?? true;
     let stdout = "";
     let stderr = "";
     let lineBuffer = "";
@@ -152,10 +171,17 @@ function runBinary(
       }
     };
 
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      killChild();
-    }, options.timeoutMs);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const resetInactivityTimer = () => {
+      if (timeout) clearTimeout(timeout);
+      if (options.inactivityTimeoutMs > 0) {
+        timeout = setTimeout(() => {
+          timedOut = true;
+          killChild();
+        }, options.inactivityTimeoutMs);
+      }
+    };
+    resetInactivityTimer();
 
     const onAbort = () => {
       aborted = true;
@@ -171,8 +197,11 @@ function runBinary(
     }
 
     child.stdout.on("data", (chunk: Buffer) => {
+      resetInactivityTimer();
       const text = chunk.toString("utf8");
-      stdout += text;
+      if (collectStdout) {
+        stdout += text;
+      }
 
       if (options.onLine) {
         lineBuffer += text;
@@ -185,8 +214,10 @@ function runBinary(
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      resetInactivityTimer();
       const text = chunk.toString("utf8");
-      stderr += text;
+      // Keep last 64KB of stderr so long playlists don't bloat memory
+      stderr = (stderr + text).slice(-65536);
 
       if (options.onLine) {
         for (const line of text.split(/\r?\n/)) {
@@ -196,13 +227,13 @@ function runBinary(
     });
 
     child.on("error", (err) => {
-      clearTimeout(timeout);
+      if (timeout) clearTimeout(timeout);
       options.signal?.removeEventListener("abort", onAbort);
       reject(err);
     });
 
     child.on("close", (code) => {
-      clearTimeout(timeout);
+      if (timeout) clearTimeout(timeout);
       options.signal?.removeEventListener("abort", onAbort);
 
       if (options.onLine && lineBuffer.trim()) {
@@ -210,7 +241,7 @@ function runBinary(
       }
 
       if (timedOut) {
-        reject(new Error("Process timed out"));
+        reject(new Error("Process timed out due to inactivity"));
         return;
       }
       if (aborted) {
@@ -254,7 +285,6 @@ function extractQualityOptions(formats: unknown): {
       hasAnyVideo = true;
     }
 
-    // Only include actual video formats with known height (exclude audio-only & storyboards)
     if (vcodec !== "none" && height >= 144 && height <= 4320 && ext !== "mhtml") {
       hasAnyVideo = true;
       const displayHeight = width > 0 ? Math.min(width, height) : height;
@@ -291,35 +321,90 @@ function extractQualityOptions(formats: unknown): {
   return { heights, qualityOptions, hasVideo: hasAnyVideo };
 }
 
-/**
- * Chooses playlist flags so:
- * - Single videos carrying a `&list=` param (e.g. YouTube Mix) extract the video (`--no-playlist`)
- * - Standalone `/playlist` URLs inspect playlist metadata quickly (`--flat-playlist`)
- * - Multi-media posts & generic embedded video pages (Instagram carousels, X posts,
- *   Reddit galleries, HTML5 embeds) extract the first media item cleanly (`--playlist-items 1`)
- */
-function buildPlaylistArgs(rawUrl: string, mode: "info" | "download"): string[] {
+function analyzeUrlPlaylistShape(rawUrl: string): {
+  isStandalonePlaylist: boolean;
+  embeddedPlaylistUrl: string | null;
+  isInfiniteRadioMix: boolean;
+} {
   try {
     const parsed = new URL(rawUrl);
-    const hasVideoId = parsed.searchParams.has("v");
-    const hasListId = parsed.searchParams.has("list");
+    const host = parsed.hostname.toLowerCase();
+    const v = parsed.searchParams.get("v");
+    const list = parsed.searchParams.get("list");
+    const isInfiniteRadioMix = Boolean(list && list.startsWith("RD"));
 
-    if (hasVideoId && hasListId) {
-      return ["--no-playlist"];
+    if (v && list && (host.includes("youtube.com") || host.includes("youtu.be"))) {
+      return {
+        isStandalonePlaylist: false,
+        embeddedPlaylistUrl: isInfiniteRadioMix
+          ? rawUrl
+          : `https://www.youtube.com/playlist?list=${encodeURIComponent(list)}`,
+        isInfiniteRadioMix,
+      };
     }
 
     if (
-      mode === "info" &&
-      !hasVideoId &&
-      (parsed.pathname.includes("/playlist") || parsed.pathname.includes("/sets/"))
+      !v &&
+      (parsed.pathname.includes("/playlist") ||
+        parsed.pathname.includes("/sets/") ||
+        parsed.pathname.includes("/album/") ||
+        parsed.pathname.includes("/albums/"))
     ) {
-      return ["--flat-playlist", "--playlist-items", "1:25"];
+      return {
+        isStandalonePlaylist: true,
+        embeddedPlaylistUrl: null,
+        isInfiniteRadioMix,
+      };
     }
   } catch {
-    // ignore URL parse error
+    // ignore
   }
 
-  return ["--playlist-items", "1"];
+  return {
+    isStandalonePlaylist: false,
+    embeddedPlaylistUrl: null,
+    isInfiniteRadioMix: false,
+  };
+}
+
+function extractPlaylistEntries(rawEntries: unknown): PlaylistEntryItem[] {
+  if (!Array.isArray(rawEntries)) return [];
+  const items: PlaylistEntryItem[] = [];
+
+  rawEntries.forEach((raw, idx) => {
+    if (!raw || typeof raw !== "object") return;
+    const entry = raw as Record<string, unknown>;
+    const title =
+      typeof entry.title === "string" && entry.title.trim()
+        ? entry.title.trim()
+        : `Item ${idx + 1}`;
+    // Skip deleted/private placeholders when marked explicitly by yt-dlp flat-playlist
+    if (title === "[Deleted video]" || title === "[Private video]") {
+      return;
+    }
+    const id =
+      typeof entry.id === "string" && entry.id
+        ? entry.id
+        : String(idx + 1);
+    const duration =
+      typeof entry.duration === "number" && Number.isFinite(entry.duration)
+        ? entry.duration
+        : null;
+    const uploader =
+      (typeof entry.uploader === "string" && entry.uploader) ||
+      (typeof entry.channel === "string" && entry.channel) ||
+      null;
+
+    items.push({
+      index: idx + 1,
+      id,
+      title,
+      duration,
+      uploader,
+    });
+  });
+
+  return items;
 }
 
 function getFfprobePath(): string {
@@ -331,10 +416,6 @@ function getFfprobePath(): string {
   return "ffprobe";
 }
 
-/**
- * Probes a direct stream URL with ffprobe (restricted to HTTP/HTTPS protocols)
- * to extract duration and resolution when yt-dlp doesn't handle the page.
- */
 async function probeDirectStream(streamUrl: string): Promise<{
   duration: number | null;
   width: number | null;
@@ -356,7 +437,7 @@ async function probeDirectStream(streamUrl: string): Promise<{
         "--",
         streamUrl,
       ],
-      { timeoutMs: 8_000 },
+      { inactivityTimeoutMs: 10_000 },
     );
 
     if (res.code !== 0) {
@@ -389,38 +470,48 @@ async function probeDirectStream(streamUrl: string): Promise<{
 function parseYtDlpInfoJson(
   parsed: Record<string, unknown>,
   fallbackUrl: string,
+  isStandalonePlaylist: boolean,
 ): MediaInfo {
   const cfg = getConfig();
-  const entries = Array.isArray(parsed.entries)
-    ? parsed.entries.filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
-    : [];
+  const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
+  const validEntries = rawEntries.filter(
+    (e): e is Record<string, unknown> => Boolean(e && typeof e === "object"),
+  );
 
-  const isPlaylist = parsed._type === "playlist" && entries.length > 1;
+  const playlistItems = extractPlaylistEntries(rawEntries);
+  const isPlaylist = parsed._type === "playlist" && playlistItems.length > 1;
+
   const primary =
-    parsed._type === "playlist" && entries.length > 0 && !Array.isArray(parsed.formats)
-      ? entries[0]
+    parsed._type === "playlist" && validEntries.length > 0 && !Array.isArray(parsed.formats)
+      ? validEntries[0]
       : parsed;
 
-  const durationRaw =
-    typeof primary.duration === "number"
+  const durationRaw = isPlaylist
+    ? playlistItems.reduce((acc, item) => acc + (item.duration ?? 0), 0) || null
+    : typeof primary.duration === "number"
       ? primary.duration
       : typeof parsed.duration === "number"
         ? parsed.duration
         : null;
 
-  if (durationRaw !== null && durationRaw > cfg.maxDurationMin * 60) {
+  if (
+    !isPlaylist &&
+    cfg.maxDurationMin > 0 &&
+    durationRaw !== null &&
+    durationRaw > cfg.maxDurationMin * 60
+  ) {
     throw new Error("This video exceeds the maximum allowed duration");
   }
 
   let thumbnail: string | null =
-    (typeof primary.thumbnail === "string" && primary.thumbnail) ||
     (typeof parsed.thumbnail === "string" && parsed.thumbnail) ||
+    (typeof primary.thumbnail === "string" && primary.thumbnail) ||
     null;
 
-  const thumbs = Array.isArray(primary.thumbnails)
-    ? primary.thumbnails
-    : Array.isArray(parsed.thumbnails)
-      ? parsed.thumbnails
+  const thumbs = Array.isArray(parsed.thumbnails) && parsed.thumbnails.length > 0
+    ? parsed.thumbnails
+    : Array.isArray(primary.thumbnails)
+      ? primary.thumbnails
       : [];
   if (!thumbnail && thumbs.length > 0) {
     const lastThumb = thumbs[thumbs.length - 1] as Record<string, unknown>;
@@ -430,15 +521,16 @@ function parseYtDlpInfoJson(
   }
 
   const uploader =
+    (typeof parsed.uploader === "string" && parsed.uploader) ||
+    (typeof parsed.channel === "string" && parsed.channel) ||
     (typeof primary.uploader === "string" && primary.uploader) ||
     (typeof primary.channel === "string" && primary.channel) ||
     (typeof primary.creator === "string" && primary.creator) ||
-    (typeof parsed.uploader === "string" && parsed.uploader) ||
     null;
 
   const site =
-    (typeof primary.extractor_key === "string" && primary.extractor_key) ||
     (typeof parsed.extractor_key === "string" && parsed.extractor_key) ||
+    (typeof primary.extractor_key === "string" && primary.extractor_key) ||
     (typeof primary.extractor === "string" && primary.extractor) ||
     new URL(fallbackUrl).hostname.replace(/^www\./i, "");
 
@@ -451,26 +543,41 @@ function parseYtDlpInfoJson(
     ? primary.formats
     : parsed.formats;
 
-  const { heights, qualityOptions, hasVideo: formatsHaveVideo } =
+  let { heights, qualityOptions, hasVideo: formatsHaveVideo } =
     extractQualityOptions(formatsSource);
 
-  // Determine whether video is available even when formats array is omitted (e.g. direct single stream or flat playlist)
   const vcodec = typeof primary.vcodec === "string" ? primary.vcodec : "";
   const ext = typeof primary.ext === "string" ? primary.ext.toLowerCase() : "";
   const audioOnlyExts = new Set(["mp3", "m4a", "aac", "wav", "ogg", "opus", "flac"]);
-  const hasVideo =
-    formatsHaveVideo ||
-    isPlaylist ||
-    (vcodec !== "none" && !audioOnlyExts.has(ext));
+  const isSoundCloudOrAudioSite = /soundcloud|bandcamp|mixcloud/i.test(site);
+
+  const hasVideo = isSoundCloudOrAudioSite
+    ? false
+    : formatsHaveVideo ||
+      isPlaylist ||
+      (vcodec !== "none" && !audioOnlyExts.has(ext));
+
+  // For flat playlists where per-item formats weren't fetched upfront, expose standard resolution stages
+  if (isPlaylist && hasVideo && heights.length === 0) {
+    heights = [...STANDARD_PLAYLIST_HEIGHTS];
+    qualityOptions = heights.map((h) => ({
+      height: h,
+      displayHeight: h,
+      approxSizeBytes: null,
+    }));
+  }
 
   return {
     title,
+    playlistTitle: isPlaylist ? title : undefined,
     thumbnail,
     duration: durationRaw,
     uploader,
     site,
     isPlaylist,
-    playlistCount: isPlaylist ? entries.length : undefined,
+    isStandalonePlaylist: isPlaylist ? isStandalonePlaylist : false,
+    playlistCount: isPlaylist ? playlistItems.length : undefined,
+    entries: isPlaylist ? playlistItems : undefined,
     heights,
     qualityOptions,
     maxFilesizeMb: cfg.maxFilesizeMb,
@@ -478,11 +585,14 @@ function parseYtDlpInfoJson(
   };
 }
 
-async function runYtDlpInfoOnce(targetUrl: string): Promise<SpawnOutput> {
+async function runYtDlpInfoWithArgs(
+  targetUrl: string,
+  playlistArgs: string[],
+): Promise<SpawnOutput> {
   const cfg = getConfig();
-  const playlistArgs = buildPlaylistArgs(targetUrl, "info");
   const baseArgs = [
     "--dump-single-json",
+    "--ignore-errors",
     ...playlistArgs,
     "--no-warnings",
     "--no-exec",
@@ -491,15 +601,15 @@ async function runYtDlpInfoOnce(targetUrl: string): Promise<SpawnOutput> {
   ];
 
   let result = await runBinary(cfg.ytdlpPath, [...baseArgs, "--", targetUrl], {
-    timeoutMs: 45_000,
+    inactivityTimeoutMs: 60_000,
   });
 
-  if (result.code !== 0 && isRetryableError(result.stderr)) {
+  if (result.code !== 0 && !result.stdout.trim() && isRetryableError(result.stderr)) {
     logMessage("info", "Retrying yt-dlp info extraction with alternate options");
     result = await runBinary(
       cfg.ytdlpPath,
       [...baseArgs, "--force-ipv4", "--no-cache-dir", "--", targetUrl],
-      { timeoutMs: 45_000 },
+      { inactivityTimeoutMs: 60_000 },
     );
   }
 
@@ -507,36 +617,108 @@ async function runYtDlpInfoOnce(targetUrl: string): Promise<SpawnOutput> {
 }
 
 /**
- * Fetches metadata and available video qualities for a validated URL.
- * Falls back to HTML/OpenGraph/iframe/direct-stream media discovery when yt-dlp
- * does not natively recognize the webpage.
+ * Fetches metadata, available video qualities, and full playlist items (if applicable).
  */
 export async function getMediaInfo(url: string): Promise<MediaInfo> {
   const cfg = getConfig();
-  const result = await runYtDlpInfoOnce(url);
+  const shape = analyzeUrlPlaylistShape(url);
 
-  if (result.code === 0) {
+  // Case 1: Standalone playlist URL (e.g. /playlist?list=..., /sets/..., /album/...)
+  if (shape.isStandalonePlaylist) {
+    const flatArgs = shape.isInfiniteRadioMix
+      ? ["--flat-playlist", "--playlist-items", "1:50"]
+      : ["--flat-playlist"];
+    const plResult = await runYtDlpInfoWithArgs(url, flatArgs);
+    if (plResult.stdout.trim()) {
+      const parsed = JSON.parse(plResult.stdout) as Record<string, unknown>;
+      return parseYtDlpInfoJson(parsed, url, true);
+    }
+  }
+
+  // Case 2: Video URL that ALSO carries a playlist parameter (e.g. watch?v=...&list=PL... or RD...)
+  if (shape.embeddedPlaylistUrl) {
+    const flatArgs = shape.isInfiniteRadioMix
+      ? ["--yes-playlist", "--flat-playlist", "--playlist-items", "1:50"]
+      : ["--yes-playlist", "--flat-playlist"];
+
+    const [videoRes, plRes] = await Promise.all([
+      runYtDlpInfoWithArgs(url, ["--no-playlist"]),
+      runYtDlpInfoWithArgs(shape.embeddedPlaylistUrl, flatArgs).catch(() => null),
+    ]);
+
+    if (videoRes.stdout.trim()) {
+      const parsedVideo = JSON.parse(videoRes.stdout) as Record<string, unknown>;
+      const videoInfo = parseYtDlpInfoJson(parsedVideo, url, false);
+
+      if (plRes?.stdout.trim()) {
+        try {
+          const parsedPl = JSON.parse(plRes.stdout) as Record<string, unknown>;
+          const entries = extractPlaylistEntries(parsedPl.entries);
+          if (entries.length > 1) {
+            return {
+              ...videoInfo,
+              isPlaylist: true,
+              isStandalonePlaylist: false,
+              playlistTitle:
+                typeof parsedPl.title === "string" && parsedPl.title.trim()
+                  ? parsedPl.title.trim()
+                  : "Playlist",
+              playlistCount: entries.length,
+              entries,
+            };
+          }
+        } catch {
+          // Ignore playlist enrichment error and return single video info
+        }
+      }
+
+      return videoInfo;
+    }
+  }
+
+  // Case 3: Any other URL — inspect with --flat-playlist first to see if it's a multi-item playlist/carousel/set,
+  // and if it's a single video, fetch full format details!
+  const initialRes = await runYtDlpInfoWithArgs(url, ["--flat-playlist"]);
+
+  if (initialRes.stdout.trim()) {
     let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(result.stdout) as Record<string, unknown>;
+      parsed = JSON.parse(initialRes.stdout) as Record<string, unknown>;
     } catch {
       throw new Error("Could not parse metadata returned by yt-dlp");
     }
-    return parseYtDlpInfoJson(parsed, url);
+
+    if (parsed._type === "playlist" && Array.isArray(parsed.entries) && parsed.entries.length > 1) {
+      return parseYtDlpInfoJson(parsed, url, true);
+    }
+
+    // If flat-playlist returned a 1-item wrapper without formats, fetch full formats for item 1
+    if (parsed._type === "playlist" && !Array.isArray(parsed.formats)) {
+      const fullSingle = await runYtDlpInfoWithArgs(url, ["--playlist-items", "1"]);
+      if (fullSingle.stdout.trim()) {
+        try {
+          const fullParsed = JSON.parse(fullSingle.stdout) as Record<string, unknown>;
+          return parseYtDlpInfoJson(fullParsed, url, false);
+        } catch {
+          // fall through
+        }
+      }
+    }
+
+    return parseYtDlpInfoJson(parsed, url, false);
   }
 
   // Fallback: inspect webpage for embedded players, <video>/<audio> tags, OpenGraph streams, or direct media
-  if (shouldAttemptWebpageFallback(result.stderr)) {
+  if (shouldAttemptWebpageFallback(initialRes.stderr)) {
     logMessage("info", "Attempting fallback webpage media discovery");
     const discovered = await discoverMediaFromWebpage(url).catch(() => null);
 
     if (discovered) {
-      // Try yt-dlp on the discovered embedded/stream URL first (e.g. Vimeo/YouTube iframe or HLS manifest)
-      const subResult = await runYtDlpInfoOnce(discovered.mediaUrl);
-      if (subResult.code === 0) {
+      const subResult = await runYtDlpInfoWithArgs(discovered.mediaUrl, ["--playlist-items", "1"]);
+      if (subResult.stdout.trim()) {
         try {
           const parsed = JSON.parse(subResult.stdout) as Record<string, unknown>;
-          const info = parseYtDlpInfoJson(parsed, discovered.mediaUrl);
+          const info = parseYtDlpInfoJson(parsed, discovered.mediaUrl, false);
           return {
             ...info,
             title:
@@ -550,9 +732,12 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
         }
       }
 
-      // Direct stream fallback via ffprobe
       const probe = await probeDirectStream(discovered.mediaUrl);
-      if (probe.duration !== null && probe.duration > cfg.maxDurationMin * 60) {
+      if (
+        cfg.maxDurationMin > 0 &&
+        probe.duration !== null &&
+        probe.duration > cfg.maxDurationMin * 60
+      ) {
         throw new Error("This video exceeds the maximum allowed duration");
       }
 
@@ -588,13 +773,9 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
     }
   }
 
-  throw new Error(result.stderr || "yt-dlp failed to fetch media info");
+  throw new Error(initialRes.stderr || "yt-dlp failed to fetch media info");
 }
 
-/**
- * Downloads and converts a direct stream URL into MP4 or MP3 using ffmpeg safely
- * (restricted to HTTP/HTTPS network protocols only).
- */
 async function downloadDirectWithFfmpeg(params: {
   streamUrl: string;
   type: "video" | "audio";
@@ -608,7 +789,7 @@ async function downloadDirectWithFfmpeg(params: {
 }): Promise<DownloadResult> {
   const cfg = getConfig();
   const jobs = getJobManager();
-  const maxBytes = cfg.maxFilesizeMb * 1024 * 1024;
+  const maxBytes = cfg.maxFilesizeMb > 0 ? cfg.maxFilesizeMb * 1024 * 1024 : 0;
   const ext = params.type === "audio" ? "mp3" : "mp4";
   const outPath = path.join(params.tempDir, `media.${ext}`);
 
@@ -625,6 +806,8 @@ async function downloadDirectWithFfmpeg(params: {
     "http,https,tcp,tls,crypto",
   ];
 
+  const fsLimitArgs = maxBytes > 0 ? ["-fs", String(maxBytes)] : [];
+
   if (params.type === "audio") {
     const bitrate = params.audioBitrate ? `${params.audioBitrate}k` : "320k";
     args.push(
@@ -635,12 +818,10 @@ async function downloadDirectWithFfmpeg(params: {
       "libmp3lame",
       "-b:a",
       bitrate,
-      "-fs",
-      String(maxBytes),
+      ...fsLimitArgs,
       outPath,
     );
   } else if (params.isAudioOnlySource) {
-    // Wrap an audio-only stream in a clean 1280x720 H.264 + AAC MP4 container
     args.push(
       "-f",
       "lavfi",
@@ -661,14 +842,12 @@ async function downloadDirectWithFfmpeg(params: {
       "192k",
       "-movflags",
       "+faststart",
-      "-fs",
-      String(maxBytes),
+      ...fsLimitArgs,
       outPath,
     );
   } else {
     args.push("-i", params.streamUrl);
     if (params.height && params.height > 0) {
-      // Scale down only if larger than requested height, preserving aspect ratio (even dimensions)
       args.push(
         "-vf",
         `scale=-2:'min(${params.height},ih)'`,
@@ -689,15 +868,15 @@ async function downloadDirectWithFfmpeg(params: {
       "192k",
       "-movflags",
       "+faststart",
-      "-fs",
-      String(maxBytes),
+      ...fsLimitArgs,
       outPath,
     );
   }
 
   const res = await runBinary(cfg.ffmpegPath, args, {
-    timeoutMs: cfg.downloadTimeoutSec * 1000,
+    inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
     signal: params.signal,
+    collectStdout: false,
   });
 
   if (res.code !== 0) {
@@ -705,7 +884,7 @@ async function downloadDirectWithFfmpeg(params: {
   }
 
   const stat = await fs.stat(outPath);
-  if (stat.size >= maxBytes - 1024) {
+  if (maxBytes > 0 && stat.size >= maxBytes - 1024) {
     throw new Error("File exceeds the maximum file size");
   }
 
@@ -725,17 +904,13 @@ async function downloadDirectWithFfmpeg(params: {
   };
 }
 
-/**
- * Converts a local audio-only file into a playable MP4 video (dark canvas + AAC)
- * when a user requests MP4 from an audio-only source (e.g. SoundCloud).
- */
 async function wrapLocalAudioIntoMp4(
   audioPath: string,
   tempDir: string,
   signal?: AbortSignal,
 ): Promise<string> {
   const cfg = getConfig();
-  const outMp4 = path.join(tempDir, "wrapped_video.mp4");
+  const outMp4 = path.join(tempDir, `${path.parse(audioPath).name}_video.mp4`);
   const res = await runBinary(
     cfg.ffmpegPath,
     [
@@ -762,8 +937,9 @@ async function wrapLocalAudioIntoMp4(
       outMp4,
     ],
     {
-      timeoutMs: cfg.downloadTimeoutSec * 1000,
+      inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
       signal,
+      collectStdout: false,
     },
   );
   if (res.code !== 0) {
@@ -774,18 +950,32 @@ async function wrapLocalAudioIntoMp4(
 }
 
 /**
- * Downloads and merges/converts media into tempDir, emitting SSE progress updates.
+ * Downloads single media or an entire playlist (all items or selected indices),
+ * merging/converting with no duration/length restrictions by default and packaging
+ * multi-item playlist downloads into a single streaming ZIP archive.
  */
 export async function downloadMedia(params: {
   url: string;
   type: "video" | "audio";
   height?: number;
   audioBitrate?: AudioBitrate;
+  playlist?: boolean;
+  playlistItems?: number[];
   jobId: string;
   tempDir: string;
   signal?: AbortSignal;
 }): Promise<DownloadResult> {
-  const { url, type, height, audioBitrate, jobId, tempDir, signal } = params;
+  const {
+    url,
+    type,
+    height,
+    audioBitrate,
+    playlist = false,
+    playlistItems,
+    jobId,
+    tempDir,
+    signal,
+  } = params;
   const cfg = getConfig();
   const jobs = getJobManager();
 
@@ -796,8 +986,15 @@ export async function downloadMedia(params: {
     eta: null,
   });
 
-  const outputTemplate = path.join(tempDir, "media.%(ext)s");
+  const shape = analyzeUrlPlaylistShape(url);
+  // If user requested full playlist on a watch?v=...&list=... URL, use the canonical playlist URL
+  const effectiveUrl =
+    playlist && shape.embeddedPlaylistUrl ? shape.embeddedPlaylistUrl : url;
+
   const expectedExt = type === "audio" ? "mp3" : "mp4";
+  const outputTemplate = playlist
+    ? path.join(tempDir, "item_%(playlist_index)04d_%(title).80B.%(ext)s")
+    : path.join(tempDir, "media.%(ext)s");
 
   const formatArgs: string[] = [];
   if (type === "audio") {
@@ -811,8 +1008,6 @@ export async function downloadMedia(params: {
       audioBitrate ? `${audioBitrate}K` : "0",
     );
   } else {
-    // Prioritize highest available resolution first (4K/2K/8K supported),
-    // with fallback to `bestaudio/best` so audio-only sources (like SoundCloud) also succeed.
     const videoFormat =
       height && Number.isFinite(height) && height > 0
         ? `bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/bestvideo+bestaudio/best`
@@ -831,13 +1026,39 @@ export async function downloadMedia(params: {
 
   let detectedTitle = "download";
   let sawDownloadProgress = false;
+  let currentItem: number | undefined;
+  let totalItems: number | undefined =
+    playlistItems && playlistItems.length > 0 ? playlistItems.length : undefined;
 
   const handleLine = (line: string) => {
     if (line.startsWith("TITLE|")) {
       const t = line.slice("TITLE|".length).trim();
-      if (t && t !== "NA") {
+      if (t && t !== "NA" && detectedTitle === "download") {
         detectedTitle = t;
       }
+      return;
+    }
+
+    if (line.startsWith("PLTITLE|")) {
+      const pt = line.slice("PLTITLE|".length).trim();
+      if (pt && pt !== "NA") {
+        detectedTitle = pt;
+      }
+      return;
+    }
+
+    const itemMatch = line.match(/Downloading (?:item|video)\s+(\d+)\s+of\s+(\d+)/i);
+    if (itemMatch) {
+      currentItem = Number.parseInt(itemMatch[1], 10);
+      totalItems = Number.parseInt(itemMatch[2], 10);
+      jobs.update(jobId, {
+        stage: "downloading",
+        percent: 0,
+        speed: null,
+        eta: null,
+        currentItem,
+        totalItems,
+      });
       return;
     }
 
@@ -862,6 +1083,8 @@ export async function downloadMedia(params: {
         percent,
         speed,
         eta,
+        currentItem,
+        totalItems,
       });
       return;
     }
@@ -872,6 +1095,8 @@ export async function downloadMedia(params: {
         percent: 99,
         speed: null,
         eta: null,
+        currentItem,
+        totalItems,
       });
       return;
     }
@@ -882,24 +1107,47 @@ export async function downloadMedia(params: {
         percent: 99,
         speed: null,
         eta: null,
+        currentItem,
+        totalItems,
       });
     }
   };
 
+  const buildDownloadPlaylistArgs = (targetUrl: string): string[] => {
+    if (playlist) {
+      const args = ["--yes-playlist", "--ignore-errors"];
+      if (playlistItems && playlistItems.length > 0) {
+        args.push("--playlist-items", playlistItems.join(","));
+      } else if (shape.isInfiniteRadioMix) {
+        args.push("--playlist-items", "1:50");
+      }
+      return args;
+    }
+
+    // Single item download
+    const targetShape = analyzeUrlPlaylistShape(targetUrl);
+    if (targetShape.embeddedPlaylistUrl) {
+      return ["--no-playlist"];
+    }
+    return ["--playlist-items", "1"];
+  };
+
   const runYtDlpDownload = async (targetUrl: string): Promise<SpawnOutput> => {
-    const playlistArgs = buildPlaylistArgs(targetUrl, "download");
+    const plArgs = buildDownloadPlaylistArgs(targetUrl);
+    const maxSizeArgs =
+      cfg.maxFilesizeMb > 0 ? ["--max-filesize", `${cfg.maxFilesizeMb}M`] : [];
+
     const baseArgs = [
-      ...playlistArgs,
+      ...plArgs,
       "--no-warnings",
       "--no-exec",
       "--no-mtime",
       "--newline",
-      "--max-filesize",
-      `${cfg.maxFilesizeMb}M`,
+      ...maxSizeArgs,
       "--progress-template",
       "download:PROGRESS|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
       "--print",
-      "before_dl:TITLE|%(title)s",
+      playlist ? "before_dl:PLTITLE|%(playlist_title)s" : "before_dl:TITLE|%(title)s",
       "-o",
       outputTemplate,
       ...formatArgs,
@@ -908,9 +1156,10 @@ export async function downloadMedia(params: {
 
     sawDownloadProgress = false;
     let res = await runBinary(cfg.ytdlpPath, [...baseArgs, "--", targetUrl], {
-      timeoutMs: cfg.downloadTimeoutSec * 1000,
+      inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
       signal,
       onLine: handleLine,
+      collectStdout: false,
     });
 
     if (res.code !== 0 && !sawDownloadProgress && isRetryableError(res.stderr)) {
@@ -919,9 +1168,10 @@ export async function downloadMedia(params: {
         cfg.ytdlpPath,
         [...baseArgs, "--force-ipv4", "--no-cache-dir", "--", targetUrl],
         {
-          timeoutMs: cfg.downloadTimeoutSec * 1000,
+          inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
           signal,
           onLine: handleLine,
+          collectStdout: false,
         },
       );
     }
@@ -929,9 +1179,10 @@ export async function downloadMedia(params: {
     return res;
   };
 
-  let result = await runYtDlpDownload(url);
+  let result = await runYtDlpDownload(effectiveUrl);
 
   const checkMaxFilesizeHit = (out: SpawnOutput) => {
+    if (cfg.maxFilesizeMb <= 0) return;
     const combined = `${out.stdout}\n${out.stderr}`.toLowerCase();
     if (combined.includes("file is larger than max-filesize")) {
       throw new Error("File is larger than max-filesize");
@@ -940,10 +1191,9 @@ export async function downloadMedia(params: {
 
   checkMaxFilesizeHit(result);
 
-  // If yt-dlp didn't support the webpage directly, try discovering embedded/direct media
-  if (result.code !== 0 && shouldAttemptWebpageFallback(result.stderr)) {
+  if (!playlist && result.code !== 0 && shouldAttemptWebpageFallback(result.stderr)) {
     logMessage("info", "Attempting fallback media discovery for download");
-    const discovered = await discoverMediaFromWebpage(url).catch(() => null);
+    const discovered = await discoverMediaFromWebpage(effectiveUrl).catch(() => null);
 
     if (discovered) {
       detectedTitle = discovered.title || detectedTitle;
@@ -969,28 +1219,74 @@ export async function downloadMedia(params: {
     }
   }
 
-  if (result.code !== 0) {
+  // Locate produced output files in tempDir
+  const rawFiles = await fs.readdir(tempDir);
+  const candidates = rawFiles
+    .filter((f) => !f.endsWith(".part") && !f.endsWith(".ytdl") && !f.endsWith(".temp"))
+    .sort();
+
+  // Note: with --ignore-errors on playlists, yt-dlp exits 1 if even 1 item in 50 was unavailable,
+  // even when 49 items downloaded cleanly! Only throw if zero files were produced.
+  if (candidates.length === 0) {
     throw new Error(result.stderr || "yt-dlp failed to download media");
   }
 
-  // Locate the produced output file in tempDir
-  const files = await fs.readdir(tempDir);
-  const candidates = files.filter(
-    (f) => !f.endsWith(".part") && !f.endsWith(".ytdl") && !f.endsWith(".temp"),
-  );
+  // Multi-file playlist packaging into ZIP
+  if (playlist && candidates.length > 1) {
+    jobs.update(jobId, {
+      stage: "zipping",
+      percent: 99,
+      speed: null,
+      eta: null,
+      currentItem: candidates.length,
+      totalItems: candidates.length,
+    });
 
+    const zipEntries = candidates.map((fileName, idx) => {
+      const diskPath = path.join(tempDir, fileName);
+      const ext = path.extname(fileName).replace(/^\./, "").toLowerCase() || expectedExt;
+      // Clean readable archive name: "01 - Track Title.mp4"
+      const cleanedBase = fileName
+        .replace(/^item_0*(\d+)_/, (_, num: string) => `${num.padStart(2, "0")} - `)
+        .replace(/\.[^.]+$/, "");
+      const archiveName = sanitizeFilename(cleanedBase || `Item ${idx + 1}`, ext);
+      return { diskPath, archiveName };
+    });
+
+    const zipPath = path.join(tempDir, "playlist_bundle.zip");
+    const zipSize = await createZipFromFiles(zipEntries, zipPath);
+
+    // Delete loose individual files after packing into ZIP to save disk space
+    await Promise.all(
+      zipEntries.map((entry) => fs.rm(entry.diskPath, { force: true }).catch(() => {})),
+    );
+
+    jobs.update(jobId, {
+      stage: "ready",
+      percent: 100,
+      speed: null,
+      eta: null,
+      currentItem: candidates.length,
+      totalItems: candidates.length,
+    });
+
+    return {
+      filePath: zipPath,
+      size: zipSize,
+      contentType: "application/zip",
+      extension: "zip",
+      title: detectedTitle,
+    };
+  }
+
+  // Single file path (or 1-item playlist selection)
   const chosenName =
     candidates.find((f) => f.toLowerCase().endsWith(`.${expectedExt}`)) ||
     candidates[0];
 
-  if (!chosenName) {
-    throw new Error("File is larger than max-filesize or no output file was created");
-  }
-
   let filePath = path.join(tempDir, chosenName);
   let actualExt = path.extname(chosenName).replace(/^\./, "").toLowerCase() || expectedExt;
 
-  // If the user asked for MP4 video, ensure the output is an actual playable .mp4
   if (type === "video" && actualExt !== "mp4") {
     jobs.update(jobId, {
       stage: "merging",
@@ -1002,7 +1298,6 @@ export async function downloadMedia(params: {
     if (audioExts.has(actualExt)) {
       filePath = await wrapLocalAudioIntoMp4(filePath, tempDir, signal);
     } else {
-      // Remux/transcode non-mp4 video container (e.g. webm/mkv/ts) into MP4
       const remuxedPath = path.join(tempDir, "remuxed.mp4");
       const remux = await runBinary(
         cfg.ffmpegPath,
@@ -1025,8 +1320,9 @@ export async function downloadMedia(params: {
           remuxedPath,
         ],
         {
-          timeoutMs: cfg.downloadTimeoutSec * 1000,
+          inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
           signal,
+          collectStdout: false,
         },
       );
       if (remux.code === 0) {
@@ -1038,9 +1334,7 @@ export async function downloadMedia(params: {
   }
 
   const stat = await fs.stat(filePath);
-  const maxBytes = cfg.maxFilesizeMb * 1024 * 1024;
-
-  if (stat.size > maxBytes) {
+  if (cfg.maxFilesizeMb > 0 && stat.size > cfg.maxFilesizeMb * 1024 * 1024) {
     throw new Error("File exceeds the maximum file size");
   }
 
@@ -1067,9 +1361,6 @@ export async function downloadMedia(params: {
   };
 }
 
-/**
- * Checks yt-dlp version and ffmpeg availability for /api/health.
- */
 export async function checkHealth(): Promise<{
   ok: boolean;
   ytdlp: { available: boolean; version: string | null };
@@ -1078,13 +1369,13 @@ export async function checkHealth(): Promise<{
   const cfg = getConfig();
 
   const [ytdlpCheck, ffmpegCheck] = await Promise.all([
-    runBinary(cfg.ytdlpPath, ["--version"], { timeoutMs: 5000 })
+    runBinary(cfg.ytdlpPath, ["--version"], { inactivityTimeoutMs: 5000 })
       .then((res) => ({
         available: res.code === 0,
         version: res.code === 0 ? res.stdout.trim() : null,
       }))
       .catch(() => ({ available: false, version: null })),
-    runBinary(cfg.ffmpegPath, ["-version"], { timeoutMs: 5000 })
+    runBinary(cfg.ffmpegPath, ["-version"], { inactivityTimeoutMs: 5000 })
       .then((res) => ({
         available: res.code === 0,
         version: res.code === 0 ? res.stdout.split("\n")[0]?.trim() || "available" : null,

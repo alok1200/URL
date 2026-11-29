@@ -4,10 +4,19 @@ import React from "react";
 import { Loader2 } from "lucide-react";
 
 export interface ClientProgressState {
-  stage: "fetching" | "downloading" | "merging" | "converting" | "ready" | "error";
+  stage:
+    | "fetching"
+    | "downloading"
+    | "merging"
+    | "converting"
+    | "zipping"
+    | "ready"
+    | "error";
   percent: number;
   speed: string | null;
   eta: string | null;
+  currentItem?: number;
+  totalItems?: number;
 }
 
 interface ProgressBarProps {
@@ -20,6 +29,7 @@ const STAGE_LABELS: Record<ClientProgressState["stage"], string> = {
   downloading: "Downloading media...",
   merging: "Merging video & audio into MP4...",
   converting: "Converting audio to MP3...",
+  zipping: "Packaging playlist into ZIP archive...",
   ready: "Sending file to your device...",
   error: "Download failed",
 };
@@ -28,10 +38,15 @@ export function ProgressBar({ progress, downloadType }: ProgressBarProps) {
   const isDeterminate =
     progress.stage === "downloading" && progress.percent > 0 && progress.percent < 100;
 
-  const label =
+  const baseLabel =
     progress.stage === "converting" && downloadType === "video"
       ? "Finalizing MP4..."
       : STAGE_LABELS[progress.stage];
+
+  const hasItemCounter =
+    typeof progress.currentItem === "number" &&
+    typeof progress.totalItems === "number" &&
+    progress.totalItems > 1;
 
   return (
     <div
@@ -40,9 +55,17 @@ export function ProgressBar({ progress, downloadType }: ProgressBarProps) {
       aria-live="polite"
     >
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
-        <div className="flex items-center gap-2 font-medium text-indigo-700 dark:text-indigo-200">
-          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-500 dark:text-indigo-400" aria-hidden="true" />
-          <span>{label}</span>
+        <div className="flex flex-wrap items-center gap-2 font-medium text-indigo-700 dark:text-indigo-200">
+          <Loader2
+            className="h-4 w-4 shrink-0 animate-spin text-indigo-500 dark:text-indigo-400"
+            aria-hidden="true"
+          />
+          {hasItemCounter && (
+            <span className="rounded-md bg-indigo-500/20 px-2 py-0.5 text-xs font-bold text-indigo-700 dark:text-indigo-200">
+              Item {progress.currentItem} / {progress.totalItems}
+            </span>
+          )}
+          <span>{baseLabel}</span>
         </div>
         <div className="flex items-center gap-2.5 font-mono text-xs text-zinc-600 dark:text-zinc-300">
           {isDeterminate && (
@@ -51,7 +74,9 @@ export function ProgressBar({ progress, downloadType }: ProgressBarProps) {
             </span>
           )}
           {progress.speed && <span>{progress.speed}</span>}
-          {progress.eta && <span className="text-zinc-500 dark:text-zinc-400">ETA {progress.eta}</span>}
+          {progress.eta && (
+            <span className="text-zinc-500 dark:text-zinc-400">ETA {progress.eta}</span>
+          )}
         </div>
       </div>
 

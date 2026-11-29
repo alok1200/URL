@@ -14,6 +14,7 @@ import { LinkInput } from "@/components/LinkInput";
 import {
   ResultCard,
   ResultCardSkeleton,
+  type DownloadTriggerOptions,
   type MediaInfoResponse,
 } from "@/components/ResultCard";
 import { type ClientProgressState } from "@/components/ProgressBar";
@@ -161,8 +162,9 @@ export default function HomePage() {
     [url, showToast],
   );
 
-  const handleDownload = async (type: "video" | "audio") => {
+  const handleDownload = async (options: DownloadTriggerOptions) => {
     if (!info || !checkedUrl || isDownloading) return;
+    const { type, playlist, playlistItems, titleOverride } = options;
 
     const jobId =
       typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -190,6 +192,8 @@ export default function HomePage() {
           percent: payload.percent ?? 0,
           speed: payload.speed ?? null,
           eta: payload.eta ?? null,
+          currentItem: payload.currentItem,
+          totalItems: payload.totalItems,
         });
       } catch {
         // Ignore malformed SSE chunks
@@ -197,6 +201,7 @@ export default function HomePage() {
     };
 
     try {
+      const targetTitle = titleOverride || info.title;
       const response = await fetch("/api/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -204,8 +209,13 @@ export default function HomePage() {
           url: checkedUrl,
           type,
           id: jobId,
-          title: info.title,
-          height: type === "video" && selectedQuality !== "best" ? selectedQuality : undefined,
+          title: targetTitle,
+          playlist,
+          playlistItems,
+          height:
+            type === "video" && selectedQuality !== "best"
+              ? selectedQuality
+              : undefined,
           audioBitrate: type === "audio" ? selectedAudioBitrate : undefined,
         }),
       });
@@ -348,7 +358,7 @@ export default function HomePage() {
               onQualityChange={setSelectedQuality}
               selectedAudioBitrate={selectedAudioBitrate}
               onAudioBitrateChange={setSelectedAudioBitrate}
-              onDownload={(type) => void handleDownload(type)}
+              onDownload={(opts) => void handleDownload(opts)}
               isDownloading={isDownloading}
               activeDownloadType={activeDownloadType}
               progress={progress}

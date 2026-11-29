@@ -93,12 +93,12 @@ Copy `.env.example` to `.env` to customize limits and options:
 
 | Name | Purpose | Default |
 |---|---|---|
-| `MAX_FILESIZE_MB` | Maximum download file size (MB) | `500` |
-| `MAX_DURATION_MIN` | Maximum media duration (minutes) | `180` |
-| `RATE_LIMIT_PER_MIN` | `/api/info` requests per IP per minute | `10` |
+| `MAX_FILESIZE_MB` | Maximum download file size in MB (`0` = unlimited) | `0` |
+| `MAX_DURATION_MIN` | Maximum media duration in minutes (`0` = unlimited) | `0` |
+| `RATE_LIMIT_PER_MIN` | `/api/info` requests per IP per minute | `15` |
 | `MAX_CONCURRENT_PER_IP` | Simultaneous downloads per IP | `3` |
 | `MAX_CONCURRENT_JOBS` | Global simultaneous downloads | `3` |
-| `DOWNLOAD_TIMEOUT_SEC` | Download/conversion timeout (seconds) | `300` |
+| `DOWNLOAD_TIMEOUT_SEC` | Inactivity timeout in seconds (resets while download progress is active) | `900` |
 | `COOKIES_FILE` | Optional path to a Netscape-format `cookies.txt` (your own account, for age-restricted or login-required links) | *(empty)* |
 | `PROXY_URL` | Optional HTTP/SOCKS proxy URL for `yt-dlp` | *(empty)* |
 | `TEMP_DIR` | Directory for temporary download files | OS temp dir |
@@ -145,7 +145,7 @@ Recommended hosting options (all support Docker):
 
 ## Design Decisions & Scope
 
-- **Playlists**: When a playlist URL is checked, the UI flags it as a playlist and downloads the first item (`--no-playlist`) so server resources stay bounded.
+- **Playlists**: Full playlist support is enabled. Direct playlist links (`/playlist?list=...`, SoundCloud `/sets/...`, albums) and video links inside playlists (`watch?v=...&list=...`) list all playlist items with checkboxes so you can download the entire playlist or selected tracks/videos packaged into a streaming `.zip` archive (ZIP64-capable for >4 GB bundles). Unavailable items inside a playlist are skipped (`--ignore-errors`) so the rest of the playlist finishes cleanly.
 - **Retry strategy**: On transient extraction failures, `yt-dlp` retries once with `--force-ipv4 --no-cache-dir` before returning a friendly error.
 - **No DRM circumvention**: DRM-protected streams (Widevine, PlayReady, FairPlay) are explicitly rejected with a clear message.
 

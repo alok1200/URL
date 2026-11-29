@@ -117,7 +117,7 @@ export function QualitySelect({
   mode,
   heights,
   qualityOptions,
-  maxFilesizeMb = 500,
+  maxFilesizeMb = 0,
   value,
   onChange,
   audioBitrate,
@@ -130,7 +130,7 @@ export function QualitySelect({
       optionByHeight.set(opt.height, opt);
     }
   }
-  const maxBytes = maxFilesizeMb * 1024 * 1024;
+  const maxBytes = maxFilesizeMb > 0 ? maxFilesizeMb * 1024 * 1024 : 0;
   const highestOption = heights.length > 0 ? optionByHeight.get(heights[0]) : undefined;
   const highestShownHeight = highestOption?.displayHeight ?? heights[0];
   const highestLabel = highestShownHeight
@@ -257,7 +257,8 @@ export function QualitySelect({
           const meta = getVideoStageMeta(shownHeight);
           const approxBytes = opt?.approxSizeBytes ?? null;
           const sizeLabel = formatApproxSize(approxBytes);
-          const overLimit = approxBytes !== null && approxBytes > maxBytes;
+          const overLimit =
+            maxBytes > 0 && approxBytes !== null && approxBytes > maxBytes;
 
           return (
             <button

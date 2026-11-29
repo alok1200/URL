@@ -5,6 +5,7 @@ export type JobStage =
   | "downloading"
   | "merging"
   | "converting"
+  | "zipping"
   | "ready"
   | "error";
 
@@ -14,6 +15,8 @@ export interface ProgressEvent {
   percent: number;
   speed: string | null;
   eta: string | null;
+  currentItem?: number;
+  totalItems?: number;
   error?: string;
 }
 
@@ -35,7 +38,7 @@ interface JobRecord {
   claimed?: boolean;
 }
 
-const JOB_TTL_MS = 2 * 60 * 1000;
+const JOB_TTL_MS = 10 * 60 * 1000; // 10 minutes to claim large playlist downloads
 
 class JobManager {
   private readonly jobs = new Map<string, JobRecord>();
@@ -94,9 +97,6 @@ class JobManager {
     this.scheduleCleanup(id);
   }
 
-  /**
-   * Claims a prepared file for streaming once. Returns undefined if missing or already claimed.
-   */
   claimPreparedFile(id: string): PreparedFile | undefined {
     const record = this.jobs.get(id);
     if (!record?.preparedFile || record.claimed) {
@@ -108,6 +108,15 @@ class JobManager {
     return file;
   }
 
+  hasActiveJobs(): boolean {
+    for (const rec of this.jobs.values()) {
+      if (rec.state.stage !== "ready" && rec.state.stage !== "error") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   getState(id: string): ProgressEvent | undefined {
     return this.jobs.get(id)?.state;
   }
@@ -116,7 +125,6 @@ class JobManager {
     const record = this.ensureJob(id);
     record.subscribers.add(callback);
 
-    // Immediately emit current known state
     callback(record.state);
 
     return () => {
@@ -148,7 +156,8 @@ const globalForJobs = globalThis as typeof globalThis & {
 export function getJobManager(): JobManager {
   if (
     !globalForJobs.__umdJobManager ||
-    typeof globalForJobs.__umdJobManager.setPreparedFile !== "function"
+    typeof globalForJobs.__umdJobManager.setPreparedFile !== "function" ||
+    typeof globalForJobs.__umdJobManager.hasActiveJobs !== "function"
   ) {
     globalForJobs.__umdJobManager = new JobManager();
   }

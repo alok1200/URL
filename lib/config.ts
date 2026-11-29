@@ -16,6 +16,15 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/**
+ * Parses a non-negative integer where `0` means unlimited.
+ */
+function parseNonNegativeInt(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 function parseLogLevel(value: string | undefined): LogLevel {
   if (
     value === "silent" ||
@@ -34,12 +43,15 @@ export function getConfig() {
     : path.join(os.tmpdir(), "universal-media-downloader");
 
   return {
-    maxFilesizeMb: parsePositiveInt(process.env.MAX_FILESIZE_MB, 500),
-    maxDurationMin: parsePositiveInt(process.env.MAX_DURATION_MIN, 180),
-    rateLimitPerMin: parsePositiveInt(process.env.RATE_LIMIT_PER_MIN, 10),
+    // 0 = unlimited file size by default (set MAX_FILESIZE_MB > 0 to enforce a cap)
+    maxFilesizeMb: parseNonNegativeInt(process.env.MAX_FILESIZE_MB, 0),
+    // 0 = unlimited duration by default (set MAX_DURATION_MIN > 0 to enforce a cap)
+    maxDurationMin: parseNonNegativeInt(process.env.MAX_DURATION_MIN, 0),
+    rateLimitPerMin: parsePositiveInt(process.env.RATE_LIMIT_PER_MIN, 15),
     maxConcurrentPerIp: parsePositiveInt(process.env.MAX_CONCURRENT_PER_IP, 3),
     maxConcurrentJobs: parsePositiveInt(process.env.MAX_CONCURRENT_JOBS, 3),
-    downloadTimeoutSec: parsePositiveInt(process.env.DOWNLOAD_TIMEOUT_SEC, 300),
+    // Inactivity timeout in seconds (resets whenever progress output arrives)
+    downloadTimeoutSec: parsePositiveInt(process.env.DOWNLOAD_TIMEOUT_SEC, 900),
     cookiesFile: process.env.COOKIES_FILE?.trim() || "",
     proxyUrl: process.env.PROXY_URL?.trim() || "",
     tempDir: tempBase,
