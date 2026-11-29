@@ -70,7 +70,7 @@ export function LinkInput({
             </label>
             <input
               id="media-url-input"
-              type="url"
+              type="text"
               inputMode="url"
               autoComplete="off"
               spellCheck={false}

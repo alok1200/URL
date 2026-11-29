@@ -30,6 +30,14 @@ interface VideoStageMeta {
 }
 
 function getVideoStageMeta(height: number): VideoStageMeta {
+  if (height >= 4320) {
+    return {
+      tier: "8K Ultra HD",
+      badge: "8K",
+      pillClass:
+        "bg-rose-500/15 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300",
+    };
+  }
   if (height >= 2160) {
     return {
       tier: "Ultra HD",
@@ -123,6 +131,17 @@ export function QualitySelect({
     }
   }
   const maxBytes = maxFilesizeMb * 1024 * 1024;
+  const highestOption = heights.length > 0 ? optionByHeight.get(heights[0]) : undefined;
+  const highestShownHeight = highestOption?.displayHeight ?? heights[0];
+  const highestLabel = highestShownHeight
+    ? highestShownHeight >= 4320
+      ? `Up to 8K (${highestShownHeight}p)`
+      : highestShownHeight >= 2160
+        ? `Up to 4K (${highestShownHeight}p)`
+        : highestShownHeight >= 1440
+          ? `Up to 2K (${highestShownHeight}p)`
+          : `Up to ${highestShownHeight}p`
+    : "Highest MP4";
 
   if (mode === "audio") {
     return (
@@ -225,7 +244,7 @@ export function QualitySelect({
             )}
           </div>
           <span className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-            Highest MP4
+            {highestLabel}
           </span>
         </button>
 

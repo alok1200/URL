@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Clock,
   Download,
@@ -27,6 +27,7 @@ export interface MediaInfoResponse {
   heights: number[];
   qualityOptions?: QualityOptionItem[];
   maxFilesizeMb?: number;
+  hasVideo?: boolean;
 }
 
 interface ResultCardProps {
@@ -93,7 +94,14 @@ export function ResultCard({
   activeDownloadType,
   progress,
 }: ResultCardProps) {
-  const [selectedMode, setSelectedMode] = useState<"video" | "audio">("video");
+  const [selectedMode, setSelectedMode] = useState<"video" | "audio">(
+    info.hasVideo === false ? "audio" : "video",
+  );
+
+  useEffect(() => {
+    setSelectedMode(info.hasVideo === false ? "audio" : "video");
+  }, [info.title, info.hasVideo]);
+
   const durationStr = formatDuration(info.duration);
 
   const selectedOption = info.qualityOptions?.find(

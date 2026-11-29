@@ -10,7 +10,7 @@ export interface UrlValidationResult {
 
 export type DnsLookupFn = (hostname: string) => Promise<string[]>;
 
-const MAX_URL_LENGTH = 2048;
+const MAX_URL_LENGTH = 8192;
 
 const BLOCKED_HOSTNAMES = new Set([
   "localhost",
@@ -64,21 +64,17 @@ function isPrivateIpv4(ip: string): boolean {
  * link-local, multicast, or an IPv4-mapped private address.
  */
 function isPrivateIpv6(rawIp: string): boolean {
-  // Strip zone index (e.g. fe80::1%en0) and brackets
   const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
 
-  // Unspecified or loopback
   if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
     return true;
   }
 
-  // IPv4-mapped IPv6 in dotted-quad notation (e.g. ::ffff:127.0.0.1)
   const v4MappedDotted = ip.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/);
   if (v4MappedDotted) {
     return isPrivateIpv4(v4MappedDotted[1]);
   }
 
-  // IPv4-mapped IPv6 in hex notation (e.g. ::ffff:7f00:1)
   const v4MappedHex = ip.match(/^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   if (v4MappedHex) {
     const hi = Number.parseInt(v4MappedHex[1], 16);
@@ -87,17 +83,14 @@ function isPrivateIpv6(rawIp: string): boolean {
     return isPrivateIpv4(dotted);
   }
 
-  // Unique Local Addresses (fc00::/7 -> fc.. or fd..)
   if (ip.startsWith("fc") || ip.startsWith("fd")) {
     return true;
   }
 
-  // Link-Local (fe80::/10 -> fe80..febf)
   if (/^fe[89ab][0-9a-f]:/.test(ip) || /^fe[89ab][0-9a-f]$/.test(ip)) {
     return true;
   }
 
-  // Multicast (ff00::/8)
   if (ip.startsWith("ff")) {
     return true;
   }
@@ -117,8 +110,46 @@ export function isPrivateIp(ip: string): boolean {
   if (version === 6) {
     return isPrivateIpv6(cleaned);
   }
-  // If it's not a valid IP at all, fail closed.
   return true;
+}
+
+/**
+ * Extracts a clean URL when users paste mobile "Share" text
+ * (e.g. "Watch this video! https://vt.tiktok.com/ZS8...") or bare domains
+ * (e.g. "youtube.com/watch?v=..."), while strictly rejecting CLI flags.
+ */
+function extractCandidateUrl(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  // Always reject flag-like inputs starting with "-"
+  if (trimmed.startsWith("-")) {
+    return null;
+  }
+
+  // Reject data: / javascript: / file: / ftp: schemes explicitly
+  if (/^(data|javascript|vbscript|file|ftp):/i.test(trimmed)) {
+    return null;
+  }
+
+  // If input contains an explicit http(s):// link inside share text, extract it
+  const embeddedHttp = trimmed.match(/https?:\/\/[^\s<>"'`]+/i);
+  if (embeddedHttp?.[0]) {
+    // Strip trailing punctuation commonly attached in chat/share messages
+    return embeddedHttp[0].replace(/[),.;!?]+$/, "");
+  }
+
+  // Reject any control/whitespace characters if there wasn't an embedded http(s) URL
+  if (/[\s\r\n\t\x00-\x1f]/.test(trimmed)) {
+    return null;
+  }
+
+  // Support bare domain links like "youtube.com/watch?v=..." or "youtu.be/..."
+  if (!trimmed.includes("://") && /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+
+  return trimmed;
 }
 
 /**
@@ -134,26 +165,42 @@ export function validateUrlSyntax(rawUrl: string): UrlValidationResult {
   }
 
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > MAX_URL_LENGTH) {
+  if (!trimmed) {
     return {
       valid: false,
       code: "INVALID_URL",
-      error: "Please enter a valid link (under 2048 characters).",
+      error: "Please paste a video or audio link first.",
     };
   }
 
-  // Reject flag-like inputs or whitespace/control characters
-  if (trimmed.startsWith("-") || /[\r\n\t\x00-\x1f]/.test(trimmed)) {
+  if (trimmed.startsWith("data:")) {
     return {
       valid: false,
       code: "INVALID_URL",
-      error: "That doesn't look like a valid http or https link.",
+      error: "That looks like an embedded data/image string. Please paste a web link (https://...).",
+    };
+  }
+
+  if (trimmed.length > MAX_URL_LENGTH) {
+    return {
+      valid: false,
+      code: "INVALID_URL",
+      error: `Please enter a valid link (under ${MAX_URL_LENGTH} characters).`,
+    };
+  }
+
+  const candidate = extractCandidateUrl(trimmed);
+  if (!candidate || candidate.startsWith("-") || /[\r\n\t\x00-\x1f]/.test(candidate)) {
+    return {
+      valid: false,
+      code: "INVALID_URL",
+      error: "Please enter a valid http or https link.",
     };
   }
 
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(candidate);
   } catch {
     return {
       valid: false,
@@ -194,7 +241,6 @@ export function validateUrlSyntax(rawUrl: string): UrlValidationResult {
     };
   }
 
-  // If the hostname is already an IP literal, validate it immediately
   if (net.isIP(bareHost) !== 0) {
     if (isPrivateIp(bareHost)) {
       return {
@@ -231,7 +277,6 @@ export async function validateUrl(
   const parsed = new URL(syntax.normalizedUrl);
   const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 
-  // Already checked IP literals above
   if (net.isIP(bareHost) !== 0) {
     return syntax;
   }

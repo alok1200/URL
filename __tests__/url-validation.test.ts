@@ -57,9 +57,15 @@ describe("isPrivateIp", () => {
 });
 
 describe("validateUrlSyntax", () => {
-  it("accepts valid http and https links", () => {
+  it("accepts valid http and https links, bare domains, and mobile share text", () => {
     expect(validateUrlSyntax("https://www.youtube.com/watch?v=dQw4w9WgXcQ").valid).toBe(true);
     expect(validateUrlSyntax("http://example.com/video.mp4").valid).toBe(true);
+    expect(validateUrlSyntax("youtube.com/watch?v=dQw4w9WgXcQ").normalizedUrl).toBe(
+      "https://youtube.com/watch?v=dQw4w9WgXcQ",
+    );
+    expect(
+      validateUrlSyntax("Watch this reel! https://www.instagram.com/reel/ABC123/").normalizedUrl,
+    ).toBe("https://www.instagram.com/reel/ABC123/");
   });
 
   it("rejects flag-like inputs starting with a hyphen", () => {
