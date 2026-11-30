@@ -34,7 +34,7 @@ export function getUpstreamRefusal(stderr: string): MappedError | undefined {
  * Converts raw yt-dlp, ffmpeg, or runtime error output into a safe,
  * human-readable message without leaking file paths or stack traces.
  */
-export function mapError(rawError: unknown): MappedError {
+export function mapError(rawError: unknown, operation: "info" | "download" = "download"): MappedError {
   const text =
     rawError instanceof Error
       ? rawError.message
@@ -92,7 +92,9 @@ export function mapError(rawError: unknown): MappedError {
     return {
       code: "TIMEOUT",
       status: 504,
-      message: "The request timed out while fetching or converting this media. Please try a lower quality or try again later.",
+      message: operation === "info"
+        ? "The server took too long to check this link. Try again in a moment."
+        : "The download timed out. Try a lower quality for this download or try again later.",
     };
   }
 

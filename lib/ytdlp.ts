@@ -103,7 +103,12 @@ function shouldAttemptWebpageFallback(stderr: string): boolean {
 
 function buildOptionalArgs(resolvedFfmpegPath?: string): string[] {
   const cfg = getConfig();
-  const args: string[] = ["--js-runtimes", `node:${process.execPath}`];
+  const args: string[] = [
+    "--js-runtimes",
+    "deno",
+    "--js-runtimes",
+    `node:${process.execPath}`,
+  ];
 
   if (cfg.cookiesFile) {
     args.push("--cookies", cfg.cookiesFile);
@@ -468,15 +473,70 @@ function getFfprobePath(): string {
   return probe === ffmpeg ? "ffprobe" : probe;
 }
 
+function parseFfmpegBannerProbe(stderr: string): {
+  duration: number | null;
+  width: number | null;
+  height: number | null;
+  videoCodec: string | null;
+  hasVideo: boolean;
+  hasAudio: boolean;
+} {
+  let duration: number | null = null;
+  const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
+  if (durMatch) {
+    const secs =
+      Number(durMatch[1]) * 3600 +
+      Number(durMatch[2]) * 60 +
+      Number.parseFloat(durMatch[3]);
+    if (Number.isFinite(secs) && secs > 0) {
+      duration = Math.round(secs);
+    }
+  }
+
+  const videoMatch = stderr.match(/Stream #\d+:\d+[^\r\n]*Video:\s*([a-z0-9_]+)[^\r\n]*/i);
+  const audioMatch = stderr.match(/Stream #\d+:\d+[^\r\n]*Audio:\s*([a-z0-9_]+)/i);
+  let width: number | null = null;
+  let height: number | null = null;
+  if (videoMatch) {
+    const dimMatch = videoMatch[0].match(/,\s*(\d{2,5})x(\d{2,5})(?:[\s,\[])/);
+    if (dimMatch) {
+      width = Number.parseInt(dimMatch[1], 10);
+      height = Number.parseInt(dimMatch[2], 10);
+    }
+  }
+
+  return {
+    duration,
+    width,
+    height,
+    videoCodec: videoMatch?.[1]?.toLowerCase() ?? null,
+    hasVideo: Boolean(videoMatch),
+    hasAudio: Boolean(audioMatch),
+  };
+}
+
 async function getLocalDuration(filePath: string, signal?: AbortSignal): Promise<number | undefined> {
+  const bins = await resolveRuntimeBinaries();
   const result = await runBinary(
     getFfprobePath(),
     ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", filePath],
-    { inactivityTimeoutMs: 8000, signal },
+    { inactivityTimeoutMs: 8000, signal, extraPathDir: bins.extraPathDir },
   ).catch(() => null);
   signal?.throwIfAborted();
   const duration = Number(result?.stdout.trim());
-  return result?.code === 0 && Number.isFinite(duration) ? duration : undefined;
+  if (result?.code === 0 && Number.isFinite(duration)) {
+    return duration;
+  }
+
+  // Fallback to `ffmpeg -hide_banner -i` when ffprobe is absent (e.g. serverless ffmpeg-static)
+  const ffRes = await runBinary(
+    bins.ffmpegPath,
+    ["-hide_banner", "-i", filePath],
+    { inactivityTimeoutMs: 8000, signal, extraPathDir: bins.extraPathDir },
+  ).catch(() => null);
+  signal?.throwIfAborted();
+  const parsed = ffRes ? parseFfmpegBannerProbe(ffRes.stderr) : null;
+  return parsed?.duration ?? undefined;
 }
 
 function buildRefererHeadersForFfmpeg(refererUrl?: string): string[] {
@@ -539,6 +599,32 @@ async function probeDirectStream(
     );
 
     if (res.code !== 0) {
+      // Fallback to `ffmpeg -hide_banner -i` when ffprobe is absent
+      const bins = await resolveRuntimeBinaries();
+      const ffRes = await runBinary(
+        bins.ffmpegPath,
+        [
+          "-hide_banner",
+          "-protocol_whitelist",
+          "http,https,tcp,tls,crypto",
+          ...buildRefererHeadersForFfmpeg(refererUrl),
+          "-i",
+          streamUrl,
+        ],
+        { inactivityTimeoutMs: 10_000, signal, extraPathDir: bins.extraPathDir },
+      ).catch(() => null);
+      signal?.throwIfAborted();
+      if (ffRes?.stderr) {
+        const info = parseFfmpegBannerProbe(ffRes.stderr);
+        if (info.hasVideo || info.hasAudio) {
+          return {
+            duration: info.duration,
+            width: info.width,
+            height: info.height,
+            hasVideo: info.hasVideo || !info.hasAudio,
+          };
+        }
+      }
       return { duration: null, width: null, height: null, hasVideo: true };
     }
 
@@ -1574,25 +1660,16 @@ export async function downloadMedia(params: {
     }
     actualExt = "mp4";
   } else if (type === "video" && preferH264 && actualExt === "mp4") {
-    // Verify video codec for iOS compatibility (iOS Photos rejects VP9 inside .mp4)
+    // Verify video codec for iOS compatibility (iOS Photos rejects VP9 inside .mp4).
+    // Uses ffmpeg -hide_banner -i so it works even on serverless runtimes without ffprobe.
     const probeRes = await runBinary(
-      getFfprobePath(),
-      [
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=codec_name",
-        "-of",
-        "default=nw=1:nk=1",
-        filePath,
-      ],
+      bins.ffmpegPath,
+      ["-hide_banner", "-i", filePath],
       { inactivityTimeoutMs: 8000, extraPathDir: bins.extraPathDir, signal },
     ).catch(() => null);
 
     signal?.throwIfAborted();
-    const vCodec = probeRes?.stdout.trim().toLowerCase() || "";
+    const vCodec = probeRes ? parseFfmpegBannerProbe(probeRes.stderr).videoCodec ?? "" : "";
     if (vCodec && vCodec !== "h264" && vCodec !== "hevc") {
       jobs.update(jobId, {
         stage: "merging",

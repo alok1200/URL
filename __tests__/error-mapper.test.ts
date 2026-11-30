@@ -53,6 +53,8 @@ describe("mapError", () => {
     const res = mapError(new Error("Process timed out"));
     expect(res.code).toBe("TIMEOUT");
     expect(res.status).toBe(504);
+    expect(res.message).toContain("lower quality");
+    expect(mapError(new Error("Process timed out"), "info").message).toContain("check this link");
   });
 
   it("maps file too large errors", () => {

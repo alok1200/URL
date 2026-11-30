@@ -59,6 +59,16 @@ const THEME_KEY = "linkdrop_theme_v1";
 const MAX_HISTORY = 8;
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").replace(/\/$/, "");
 
+async function readApiError(response: Response, defaultMessage: string): Promise<string> {
+  try {
+    const body = await response.json();
+    if (typeof body?.error === "string" && body.error.trim()) return body.error;
+  } catch {
+    // Hosting gateways can send a plain-text or HTML error page.
+  }
+  return defaultMessage;
+}
+
 function sanitizeFolderOrFilePart(raw: string, fallback: string): string {
   const cleaned = raw
     .normalize("NFC")
@@ -238,17 +248,15 @@ export default function HomePage() {
         const res = await fetch(
           `${API_BASE}/api/info?url=${encodeURIComponent(linkToCheck)}`,
         );
-        const data = (await res.json()) as MediaInfoResponse & { error?: string };
-
         if (!res.ok) {
-          showToast(
-            "error",
-            data.error || "Could not load details for that link.",
-          );
+          const message = res.status === 504
+            ? "The server took too long to check this link. Try again in a moment."
+            : "Could not load details for that link.";
+          showToast("error", await readApiError(res, message));
           return;
         }
 
-        setInfo(data);
+        setInfo((await res.json()) as MediaInfoResponse);
         setCheckedUrl(linkToCheck);
       } catch {
         showToast(
@@ -340,14 +348,10 @@ export default function HomePage() {
         signal: params.signal,
       });
       if (!res.ok) {
-        let message = "Download failed.";
-        try {
-          const errJson = (await res.json()) as { error?: string };
-          if (errJson.error) message = errJson.error;
-        } catch {
-          // ignore
-        }
-        throw new Error(message);
+        throw new Error(await readApiError(
+          res,
+          res.status === 504 ? "The hosted download timed out. Try a lower quality or try again later." : "Download failed.",
+        ));
       }
 
       const blob = await res.blob();
@@ -407,15 +411,18 @@ export default function HomePage() {
         }),
       });
 
+      if (!response.ok) {
+        throw new Error(await readApiError(
+          response,
+          response.status === 504 ? "The download timed out. Try a lower quality or try again later." : "Download failed.",
+        ));
+      }
+
       const data = (await response.json()) as {
         downloadUrl?: string;
         filename?: string;
-        error?: string;
       };
-
-      if (!response.ok || !data.downloadUrl) {
-        throw new Error(data.error || "Download failed.");
-      }
+      if (!data.downloadUrl) throw new Error("The server did not return a download link.");
 
       const fullDownloadUrl = data.downloadUrl.startsWith("http")
         ? data.downloadUrl

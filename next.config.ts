@@ -1,21 +1,19 @@
 import path from "node:path";
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants";
 
-const nextConfig: NextConfig = {
-  // Enable standalone output for Docker builds; keep standard output for Vercel
-  ...(process.env.DOCKER_BUILD === "1" ? { output: "standalone" } : {}),
-  // Only set local outputFileTracingRoot outside Vercel so Vercel's native file tracer works cleanly
-  ...(!process.env.VERCEL ? { outputFileTracingRoot: path.join(__dirname) } : {}),
-  serverExternalPackages: ["ffmpeg-static"],
-  // ffmpeg-static resolves the executable at runtime, so tracing only sees its JavaScript.
-  ...(process.env.VERCEL ? {
-    outputFileTracingIncludes: {
-      "/api/{download,health,info}": ["./node_modules/ffmpeg-static/ffmpeg"],
+export default function nextConfig(phase: string): NextConfig {
+  const isDev = phase === PHASE_DEVELOPMENT_SERVER;
+
+  return {
+    // Isolate dev cache (.next-dev) from production builds (.next) so `npm run build`
+    // never corrupts a running `npm run dev` server. Vercel & Docker still use `.next`.
+    ...(isDev ? { distDir: ".next-dev" } : {}),
+    ...(process.env.DOCKER_BUILD === "1" ? { output: "standalone" } : {}),
+    ...(!process.env.VERCEL ? { outputFileTracingRoot: path.join(__dirname) } : {}),
+    serverExternalPackages: ["ffmpeg-static"],
+    images: {
+      unoptimized: true,
     },
-  } : {}),
-  images: {
-    unoptimized: true,
-  },
-};
-
-export default nextConfig;
+  };
+}

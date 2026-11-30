@@ -386,7 +386,7 @@ async function handleDownload(
     });
     await finalize();
     return NextResponse.json(
-      { error: mapped.message },
+      { error: mapped.message, code: mapped.code },
       { status: mapped.status, headers: CORS_HEADERS },
     );
   }

@@ -57,7 +57,7 @@ export async function GET(request: Request) {
     const info = await getMediaInfo(validation.normalizedUrl, request.signal);
     return NextResponse.json(info, { status: 200, headers: CORS_HEADERS });
   } catch (err) {
-    const mapped = mapError(err);
+    const mapped = mapError(err, "info");
     logMessage("error", "Info extraction failed", {
       code: mapped.code,
       status: mapped.status,
