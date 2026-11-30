@@ -46,6 +46,25 @@ function canExecute(binary: string, flag: string, extraDir?: string): Promise<bo
   });
 }
 
+async function resolveBundledFfmpegStatic(): Promise<string | null> {
+  try {
+    const mod = await import("ffmpeg-static");
+    const candidate =
+      typeof mod.default === "string"
+        ? mod.default
+        : typeof mod === "string"
+          ? mod
+          : null;
+    if (candidate) {
+      await fs.access(candidate);
+      return candidate;
+    }
+  } catch {
+    // ffmpeg-static binary not available on this platform or postinstall skipped
+  }
+  return null;
+}
+
 async function downloadExecutable(url: string, destPath: string): Promise<void> {
   try {
     const stat = await fs.stat(destPath);
@@ -72,8 +91,8 @@ async function downloadExecutable(url: string, destPath: string): Promise<void> 
 /**
  * Resolves yt-dlp and ffmpeg paths.
  * - Locally & in Docker: uses the installed system binaries immediately.
- * - On Linux serverless environments (e.g. Vercel) where yt-dlp/ffmpeg are absent:
- *   bootstraps standalone Linux binaries into `/tmp/bin` once per warm instance.
+ * - On Vercel / Linux serverless: uses bundled `ffmpeg-static` + bootstraps
+ *   standalone `yt-dlp_linux` into `/tmp/linkdrop-bin` once per warm instance.
  */
 export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
   if (cachedBinaries) {
@@ -85,24 +104,34 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
 
   bootstrapPromise = (async () => {
     const cfg = getConfig();
-    const [hasYtdlp, hasFfmpeg] = await Promise.all([
+    const [hasYtdlp, hasSystemFfmpeg] = await Promise.all([
       canExecute(cfg.ytdlpPath, "--version"),
       canExecute(cfg.ffmpegPath, "-version"),
     ]);
 
+    let resolvedFfmpeg = cfg.ffmpegPath;
+    let hasFfmpeg = hasSystemFfmpeg;
+
+    if (!hasFfmpeg) {
+      const staticPath = await resolveBundledFfmpegStatic();
+      if (staticPath && (await canExecute(staticPath, "-version"))) {
+        resolvedFfmpeg = staticPath;
+        hasFfmpeg = true;
+      }
+    }
+
     if (hasYtdlp && hasFfmpeg) {
       cachedBinaries = {
         ytdlpPath: cfg.ytdlpPath,
-        ffmpegPath: cfg.ffmpegPath,
+        ffmpegPath: resolvedFfmpeg,
       };
       return cachedBinaries;
     }
 
-    // Only auto-bootstrap standalone binaries on Linux (Vercel / AWS Lambda)
     if (process.platform !== "linux") {
       return {
         ytdlpPath: cfg.ytdlpPath,
-        ffmpegPath: cfg.ffmpegPath,
+        ffmpegPath: resolvedFfmpeg,
       };
     }
 
@@ -111,28 +140,17 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
 
     const arch = process.arch === "arm64" ? "arm64" : "x64";
     const ytdlpDest = hasYtdlp ? cfg.ytdlpPath : path.join(binDir, "yt-dlp");
-    const ffmpegDest = hasFfmpeg ? cfg.ffmpegPath : path.join(binDir, "ffmpeg");
-
-    const tasks: Promise<void>[] = [];
 
     if (!hasYtdlp) {
       const ytdlpAsset = arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
       const ytdlpUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ytdlpAsset}`;
       logMessage("info", "Bootstrapping standalone yt-dlp into /tmp for serverless runtime");
-      tasks.push(downloadExecutable(ytdlpUrl, ytdlpDest));
+      await downloadExecutable(ytdlpUrl, ytdlpDest);
     }
-
-    if (!hasFfmpeg) {
-      const ffmpegUrl = `https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-${arch}`;
-      logMessage("info", "Bootstrapping standalone ffmpeg into /tmp for serverless runtime");
-      tasks.push(downloadExecutable(ffmpegUrl, ffmpegDest));
-    }
-
-    await Promise.all(tasks);
 
     cachedBinaries = {
       ytdlpPath: ytdlpDest,
-      ffmpegPath: ffmpegDest,
+      ffmpegPath: resolvedFfmpeg,
       extraPathDir: binDir,
     };
     return cachedBinaries;

@@ -223,7 +223,6 @@ export function ResultCard({
       <div className="grid gap-5 border-b border-zinc-200/80 pb-6 md:grid-cols-[260px_1fr] dark:border-white/10">
         <div className="group relative aspect-video w-full overflow-hidden rounded-2xl bg-zinc-100 ring-1 ring-black/5 dark:bg-zinc-800 dark:ring-white/10">
           {info.thumbnail ? (
-            // eslint-disable-next-line @next/next/no-img-element
             <img
               src={info.thumbnail}
               alt={displayTitle}

@@ -1,19 +1,4 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "app/api/info/route.ts": {
-      "maxDuration": 60,
-      "memory": 1024
-    },
-    "app/api/download/route.ts": {
-      "maxDuration": 60,
-      "memory": 1024
-    },
-    "app/api/progress/route.ts": {
-      "maxDuration": 60
-    },
-    "app/api/health/route.ts": {
-      "maxDuration": 30
-    }
-  }
+  "framework": "nextjs"
 }

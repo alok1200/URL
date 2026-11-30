@@ -101,7 +101,7 @@ function shouldAttemptWebpageFallback(stderr: string): boolean {
 
 function buildOptionalArgs(resolvedFfmpegPath?: string): string[] {
   const cfg = getConfig();
-  const args: string[] = ["--js-runtimes", "deno,node"];
+  const args: string[] = ["--js-runtimes", "deno", "--js-runtimes", "node"];
 
   if (cfg.cookiesFile) {
     args.push("--cookies", cfg.cookiesFile);
