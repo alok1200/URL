@@ -133,6 +133,9 @@ export function mapError(rawError: unknown): MappedError {
     };
   }
 
+  const refusal = getUpstreamRefusal(text);
+  if (refusal && refusal.code !== "SITE_REFUSED") return refusal;
+
   // Login / age-restricted / members-only
   if (
     lower.includes("sign in to confirm your age") ||
@@ -174,7 +177,6 @@ export function mapError(rawError: unknown): MappedError {
     };
   }
 
-  const refusal = getUpstreamRefusal(text);
   if (refusal) return refusal;
 
   if (

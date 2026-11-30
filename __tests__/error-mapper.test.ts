@@ -28,7 +28,7 @@ describe("mapError", () => {
   });
 
   it("maps an explicit bot check to a server block", () => {
-    const res = mapError("ERROR: Sign in to confirm you're not a bot");
+    const res = mapError("ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.");
     expect(res.code).toBe("SITE_BLOCKED");
     expect(res.status).toBe(503);
     expect(res.message).toContain("home network");
