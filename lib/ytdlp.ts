@@ -101,7 +101,7 @@ function shouldAttemptWebpageFallback(stderr: string): boolean {
 
 function buildOptionalArgs(resolvedFfmpegPath?: string): string[] {
   const cfg = getConfig();
-  const args: string[] = [];
+  const args: string[] = ["--js-runtimes", "deno,node"];
 
   if (cfg.cookiesFile) {
     args.push("--cookies", cfg.cookiesFile);
@@ -1063,6 +1063,7 @@ export async function downloadMedia(params: {
   type: "video" | "audio";
   height?: number;
   audioBitrate?: AudioBitrate;
+  preferH264?: boolean;
   playlist?: boolean;
   playlistItems?: number[];
   jobId: string;
@@ -1075,6 +1076,7 @@ export async function downloadMedia(params: {
     type,
     height,
     audioBitrate,
+    preferH264 = false,
     playlist = false,
     playlistItems,
     jobId,
@@ -1119,15 +1121,18 @@ export async function downloadMedia(params: {
       "jpg",
     );
   } else {
-    // For <=1080p, prefer H.264 (avc1) + AAC (m4a) so mobile Galleries (Android & iOS)
-    // and QuickTime play natively with thumbnails; for >1080p / Best Auto, keep highest
-    // resolution (4K/2K/8K) first and ensure audio is transcoded/muxed to AAC with +faststart.
-    const videoFormat =
-      height && Number.isFinite(height) && height > 0
+    // On iOS (preferH264) or <=1080p, prioritize H.264 (avc1) + AAC (m4a) so iPhone/iPad
+    // Photos & Safari and Android Galleries play natively; for >1080p on desktop, keep
+    // highest resolution (4K/2K/8K) first while ensuring AAC audio and +faststart.
+    const videoFormat = preferH264
+      ? height && Number.isFinite(height) && height > 0
+        ? `bestvideo[height<=${height}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=${height}][vcodec^=avc1]+bestaudio/best[height<=${height}][ext=mp4]/bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/best`
+        : "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio/best[ext=mp4]/bestvideo+bestaudio/best"
+      : height && Number.isFinite(height) && height > 0
         ? `bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/bestvideo+bestaudio/best`
         : "bestvideo+bestaudio/best";
     const sortOrder =
-      height && height <= 1080
+      preferH264 || (height && height <= 1080)
         ? "vcodec:h264,res,fps,acodec:m4a,ext:mp4:m4a"
         : "res,fps,vcodec:h264,acodec:m4a,ext:mp4:m4a";
     formatArgs.push(
@@ -1463,6 +1468,67 @@ export async function downloadMedia(params: {
       }
     }
     actualExt = "mp4";
+  } else if (type === "video" && preferH264 && actualExt === "mp4") {
+    // Verify video codec for iOS compatibility (iOS Photos rejects VP9 inside .mp4)
+    const probeRes = await runBinary(
+      getFfprobePath(),
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name",
+        "-of",
+        "default=nw=1:nk=1",
+        filePath,
+      ],
+      { inactivityTimeoutMs: 8000, extraPathDir: bins.extraPathDir },
+    ).catch(() => null);
+
+    const vCodec = probeRes?.stdout.trim().toLowerCase() || "";
+    if (vCodec && vCodec !== "h264" && vCodec !== "hevc") {
+      jobs.update(jobId, {
+        stage: "merging",
+        percent: 99,
+        speed: null,
+        eta: null,
+      });
+      const iosMp4Path = path.join(tempDir, "ios_compatible.mp4");
+      const conv = await runBinary(
+        bins.ffmpegPath,
+        [
+          "-y",
+          "-i",
+          filePath,
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "22",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-movflags",
+          "+faststart",
+          iosMp4Path,
+        ],
+        {
+          inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
+          signal,
+          collectStdout: false,
+          extraPathDir: bins.extraPathDir,
+        },
+      );
+      if (conv.code === 0) {
+        await fs.rm(filePath, { force: true }).catch(() => {});
+        filePath = iosMp4Path;
+      }
+    }
   }
 
   const stat = await fs.stat(filePath);

@@ -18,8 +18,9 @@ export const maxDuration = 60;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
   "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-  "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
+  "Access-Control-Allow-Headers": "Content-Type, Range",
+  "Access-Control-Expose-Headers":
+    "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
 };
 
 export async function OPTIONS() {
@@ -28,6 +29,11 @@ export async function OPTIONS() {
 
 export async function HEAD() {
   return new Response(null, { status: 200, headers: CORS_HEADERS });
+}
+
+function isIosClient(request: Request): boolean {
+  const ua = request.headers.get("user-agent") ?? "";
+  return /iPhone|iPad|iPod/i.test(ua);
 }
 
 function parsePlaylistItems(raw: unknown): number[] | undefined {
@@ -53,6 +59,7 @@ function parseDownloadParams(input: {
   type: string;
   height?: string | number | null;
   audioBitrate?: string | null;
+  preferH264?: boolean | string | null;
   playlist?: boolean | string | null;
   playlistItems?: unknown;
   id?: string | null;
@@ -65,6 +72,7 @@ function parseDownloadParams(input: {
       type: "video" | "audio";
       height?: number;
       audioBitrate?: AudioBitrate;
+      preferH264: boolean;
       playlist: boolean;
       playlistItems?: number[];
       jobId: string;
@@ -107,6 +115,11 @@ function parseDownloadParams(input: {
     height = parsedHeight;
   }
 
+  const preferH264 =
+    input.preferH264 === true ||
+    input.preferH264 === "true" ||
+    input.preferH264 === "1";
+
   const playlist =
     input.playlist === true || input.playlist === "true" || input.playlist === "1";
   const playlistItems = parsePlaylistItems(input.playlistItems);
@@ -130,6 +143,7 @@ function parseDownloadParams(input: {
     type: typeParam,
     height,
     audioBitrate,
+    preferH264,
     playlist,
     playlistItems,
     jobId,
@@ -137,21 +151,65 @@ function parseDownloadParams(input: {
   };
 }
 
+/**
+ * Streams a media file with HTTP Range (206 Partial Content) support,
+ * which iOS Safari / WebKit requires when inspecting & downloading MP4 videos.
+ */
 function streamFileResponse(params: {
   filePath: string;
   filename: string;
   contentType: string;
   size: number;
-  onFinish: () => Promise<void>;
+  rangeHeader?: string | null;
+  onFinish?: () => Promise<void>;
 }): Response {
+  const total = params.size;
+  const range = params.rangeHeader;
+
+  if (range && range.startsWith("bytes=") && total > 0) {
+    const [startStr, endStr] = range.replace(/bytes=/, "").split("-");
+    const start = Number.parseInt(startStr, 10);
+    const end = endStr ? Number.parseInt(endStr, 10) : total - 1;
+
+    if (
+      Number.isInteger(start) &&
+      Number.isInteger(end) &&
+      start >= 0 &&
+      end >= start &&
+      end < total
+    ) {
+      const chunkSize = end - start + 1;
+      const rangeStream = fs.createReadStream(params.filePath, { start, end });
+      if (params.onFinish) {
+        const cb = params.onFinish;
+        rangeStream.once("close", () => void cb());
+        rangeStream.once("error", () => void cb());
+      }
+      const webStream = Readable.toWeb(rangeStream) as ReadableStream<Uint8Array>;
+
+      return new Response(webStream, {
+        status: 206,
+        headers: {
+          ...CORS_HEADERS,
+          "Content-Type": params.contentType,
+          "Content-Length": String(chunkSize),
+          "Content-Range": `bytes ${start}-${end}/${total}`,
+          "Accept-Ranges": "bytes",
+          "Content-Disposition": buildContentDisposition(params.filename),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+  }
+
   const fileStream = fs.createReadStream(params.filePath);
 
-  fileStream.once("close", () => {
-    void params.onFinish();
-  });
-  fileStream.once("error", () => {
-    void params.onFinish();
-  });
+  if (params.onFinish) {
+    const cb = params.onFinish;
+    fileStream.once("close", () => void cb());
+    fileStream.once("error", () => void cb());
+  }
 
   const webStream = Readable.toWeb(fileStream) as ReadableStream<Uint8Array>;
 
@@ -160,7 +218,8 @@ function streamFileResponse(params: {
     headers: {
       ...CORS_HEADERS,
       "Content-Type": params.contentType,
-      "Content-Length": String(params.size),
+      "Content-Length": String(total),
+      "Accept-Ranges": "bytes",
       "Content-Disposition": buildContentDisposition(params.filename),
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
@@ -173,8 +232,13 @@ export async function POST(request: Request) {
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return NextResponse.json({ error: "Invalid request payload." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid request payload." },
+      { status: 400, headers: CORS_HEADERS },
+    );
   }
+
+  const ios = isIosClient(request);
 
   const parsed = parseDownloadParams({
     url: typeof body.url === "string" ? body.url : "",
@@ -185,6 +249,7 @@ export async function POST(request: Request) {
         ? body.height
         : null,
     audioBitrate: typeof body.audioBitrate === "string" ? body.audioBitrate : null,
+    preferH264: typeof body.preferH264 === "boolean" ? body.preferH264 : ios,
     playlist: typeof body.playlist === "boolean" ? body.playlist : null,
     playlistItems: body.playlistItems,
     id: typeof body.id === "string" ? body.id : null,
@@ -192,14 +257,17 @@ export async function POST(request: Request) {
   });
 
   if (!parsed.ok) {
-    return NextResponse.json({ error: parsed.error }, { status: 400 });
+    return NextResponse.json(
+      { error: parsed.error },
+      { status: 400, headers: CORS_HEADERS },
+    );
   }
 
   const validation = await validateUrl(parsed.url);
   if (!validation.valid || !validation.normalizedUrl) {
     return NextResponse.json(
       { error: validation.error ?? "Please enter a valid video or audio link." },
-      { status: 400 },
+      { status: 400, headers: CORS_HEADERS },
     );
   }
 
@@ -212,7 +280,10 @@ export async function POST(request: Request) {
       lease.reason === "IP_LIMIT"
         ? "You have reached the maximum number of simultaneous downloads. Please wait for one to finish."
         : "The server is currently busy processing other downloads. Please try again in a moment.";
-    return NextResponse.json({ error: message }, { status: 429 });
+    return NextResponse.json(
+      { error: message },
+      { status: 429, headers: CORS_HEADERS },
+    );
   }
 
   const jobs = getJobManager();
@@ -227,6 +298,7 @@ export async function POST(request: Request) {
       type: parsed.type,
       height: parsed.height,
       audioBitrate: parsed.audioBitrate,
+      preferH264: parsed.preferH264,
       playlist: parsed.playlist,
       playlistItems: parsed.playlistItems,
       jobId: parsed.jobId,
@@ -278,39 +350,45 @@ export async function POST(request: Request) {
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
-  const preparedJobId = searchParams.get("job")?.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+  const preparedJobId = searchParams
+    .get("job")
+    ?.replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 64);
 
   if (preparedJobId) {
     const jobs = getJobManager();
-    const prepared = jobs.claimPreparedFile(preparedJobId);
+    const prepared = jobs.getPreparedFile(preparedJobId);
     if (!prepared) {
       return NextResponse.json(
-        { error: "This download link has expired or was already used. Please click download again." },
-        { status: 410 },
+        {
+          error:
+            "This download link has expired. Please tap Download again.",
+        },
+        { status: 410, headers: CORS_HEADERS },
       );
     }
 
-    let cleaned = false;
-    const finish = async () => {
-      if (cleaned) return;
-      cleaned = true;
-      await cleanupPath(prepared.tempDir);
-    };
-
+    // Do NOT delete tempDir on the first stream close, because iOS Safari sends
+    // a 2-byte Range preflight before downloading the full file. JobManager's TTL
+    // timer + background sweep clean up tempDir automatically.
     return streamFileResponse({
       filePath: prepared.filePath,
       filename: prepared.filename,
       contentType: prepared.contentType,
       size: prepared.size,
-      onFinish: finish,
+      rangeHeader: request.headers.get("range"),
     });
   }
 
+  const ios = isIosClient(request);
+
   const parsed = parseDownloadParams({
     url: searchParams.get("url") ?? "",
+    referer: searchParams.get("referer"),
     type: searchParams.get("type") ?? "video",
     height: searchParams.get("height"),
     audioBitrate: searchParams.get("audioBitrate"),
+    preferH264: searchParams.get("preferH264") ?? (ios ? "1" : null),
     playlist: searchParams.get("playlist"),
     playlistItems: searchParams.get("playlistItems"),
     id: searchParams.get("id"),
@@ -318,14 +396,17 @@ export async function GET(request: Request) {
   });
 
   if (!parsed.ok) {
-    return NextResponse.json({ error: parsed.error }, { status: 400 });
+    return NextResponse.json(
+      { error: parsed.error },
+      { status: 400, headers: CORS_HEADERS },
+    );
   }
 
   const validation = await validateUrl(parsed.url);
   if (!validation.valid || !validation.normalizedUrl) {
     return NextResponse.json(
       { error: validation.error ?? "Please enter a valid video or audio link." },
-      { status: 400 },
+      { status: 400, headers: CORS_HEADERS },
     );
   }
 
@@ -338,7 +419,10 @@ export async function GET(request: Request) {
       lease.reason === "IP_LIMIT"
         ? "You have reached the maximum number of simultaneous downloads. Please wait for one to finish."
         : "The server is currently busy processing other downloads. Please try again in a moment.";
-    return NextResponse.json({ error: message }, { status: 429 });
+    return NextResponse.json(
+      { error: message },
+      { status: 429, headers: CORS_HEADERS },
+    );
   }
 
   const jobs = getJobManager();
@@ -361,6 +445,7 @@ export async function GET(request: Request) {
       type: parsed.type,
       height: parsed.height,
       audioBitrate: parsed.audioBitrate,
+      preferH264: parsed.preferH264,
       playlist: parsed.playlist,
       playlistItems: parsed.playlistItems,
       jobId: parsed.jobId,
@@ -391,6 +476,9 @@ export async function GET(request: Request) {
       status: mapped.status,
     });
     await finalize();
-    return NextResponse.json({ error: mapped.message }, { status: mapped.status });
+    return NextResponse.json(
+      { error: mapped.message },
+      { status: mapped.status, headers: CORS_HEADERS },
+    );
   }
 }

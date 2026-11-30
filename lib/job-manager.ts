@@ -97,15 +97,23 @@ class JobManager {
     this.scheduleCleanup(id);
   }
 
-  claimPreparedFile(id: string): PreparedFile | undefined {
+  /**
+   * Retrieves a prepared file without deleting it immediately, because iOS Safari
+   * and mobile download managers issue multiple GET / Range requests for the same URL.
+   * Cleanup happens automatically via the job TTL timer.
+   */
+  getPreparedFile(id: string): PreparedFile | undefined {
     const record = this.jobs.get(id);
-    if (!record?.preparedFile || record.claimed) {
+    if (!record?.preparedFile) {
       return undefined;
     }
-    record.claimed = true;
-    const file = record.preparedFile;
-    record.preparedFile = undefined;
-    return file;
+    record.updatedAt = Date.now();
+    this.scheduleCleanup(id);
+    return record.preparedFile;
+  }
+
+  claimPreparedFile(id: string): PreparedFile | undefined {
+    return this.getPreparedFile(id);
   }
 
   hasActiveJobs(): boolean {
@@ -156,7 +164,7 @@ const globalForJobs = globalThis as typeof globalThis & {
 export function getJobManager(): JobManager {
   if (
     !globalForJobs.__umdJobManager ||
-    typeof globalForJobs.__umdJobManager.setPreparedFile !== "function" ||
+    typeof globalForJobs.__umdJobManager.getPreparedFile !== "function" ||
     typeof globalForJobs.__umdJobManager.hasActiveJobs !== "function"
   ) {
     globalForJobs.__umdJobManager = new JobManager();

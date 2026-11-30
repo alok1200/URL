@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import {
+  CheckCircle2,
   CheckSquare,
   Clock,
   Download,
@@ -9,6 +10,7 @@ import {
   FolderOpen,
   ListVideo,
   Music,
+  Share2,
   Smartphone,
   Square,
   User,
@@ -54,6 +56,13 @@ export interface DownloadTriggerOptions {
   playlistTitle?: string;
 }
 
+export interface ReadyFileState {
+  downloadUrl: string;
+  filename: string;
+  type: "video" | "audio";
+  blob?: Blob;
+}
+
 interface ResultCardProps {
   info: MediaInfoResponse;
   selectedQuality: string;
@@ -65,6 +74,9 @@ interface ResultCardProps {
   isDownloading: boolean;
   activeDownloadType: "video" | "audio" | null;
   progress: ClientProgressState | null;
+  readyFile?: ReadyFileState | null;
+  onShareToPhotos?: () => void;
+  isSharingToPhotos?: boolean;
 }
 
 export function formatDuration(seconds: number | null): string | null {
@@ -116,6 +128,9 @@ export function ResultCard({
   isDownloading,
   activeDownloadType,
   progress,
+  readyFile,
+  onShareToPhotos,
+  isSharingToPhotos = false,
 }: ResultCardProps) {
   const [selectedMode, setSelectedMode] = useState<"video" | "audio">(
     info.hasVideo === false ? "audio" : "video",
@@ -478,6 +493,47 @@ export function ResultCard({
             downloadType={activeDownloadType}
             onCancelQueue={onCancelQueue}
           />
+        </div>
+      )}
+
+      {/* Ready-to-save action bar (essential on iOS Safari where async auto-clicks expire after 5s) */}
+      {!isDownloading && readyFile && (
+        <div className="mt-5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 dark:border-emerald-400/25 dark:bg-emerald-500/15">
+          <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-emerald-800 dark:text-emerald-200">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
+            <span className="truncate">Ready: {readyFile.filename}</span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <a
+              href={readyFile.downloadUrl}
+              download={readyFile.filename}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500"
+            >
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Save File ({readyFile.type === "audio" ? "MP3" : "MP4"})</span>
+            </a>
+
+            {onShareToPhotos && (
+              <button
+                type="button"
+                disabled={isSharingToPhotos}
+                onClick={onShareToPhotos}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-600/30 bg-white/80 px-4 py-3 text-sm font-semibold text-emerald-800 transition hover:bg-white disabled:opacity-50 dark:border-emerald-400/30 dark:bg-white/10 dark:text-emerald-200 dark:hover:bg-white/15"
+              >
+                <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {isSharingToPhotos
+                    ? "Opening Share Sheet..."
+                    : readyFile.type === "video"
+                      ? "Save to iPhone Photos / Share"
+                      : "Share / Save Audio"}
+                </span>
+              </button>
+            )}
+          </div>
+          <p className="mt-2 text-xs text-emerald-700/80 dark:text-emerald-300/80">
+            On iPhone / iPad: tap <strong>Save to iPhone Photos / Share</strong> → <strong>Save Video</strong> to put it directly into your Photos gallery, or tap <strong>Save File</strong> for Downloads.
+          </p>
         </div>
       )}
     </section>

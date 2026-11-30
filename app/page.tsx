@@ -17,6 +17,7 @@ import {
   type DownloadTriggerOptions,
   type MediaInfoResponse,
   type PlaylistEntryResponse,
+  type ReadyFileState,
 } from "@/components/ResultCard";
 import { type ClientProgressState } from "@/components/ProgressBar";
 import { type AudioBitrateOption } from "@/components/QualitySelect";
@@ -72,6 +73,19 @@ function sanitizeFolderOrFilePart(raw: string, fallback: string): string {
     .slice(0, 90)
     .replace(/[\s.]+$/g, "");
   return cleaned || fallback;
+}
+
+function detectIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  // iPadOS 13+ sends Macintosh UA with touch points
+  return /Macintosh/i.test(ua) && navigator.maxTouchPoints > 1;
+}
+
+function detectCanFileShare(): boolean {
+  if (typeof navigator === "undefined" || typeof File === "undefined") return false;
+  return typeof navigator.share === "function" && typeof navigator.canShare === "function";
 }
 
 function makeJobId(): string {
@@ -135,11 +149,16 @@ export default function HomePage() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [isDark, setIsDark] = useState(true);
+  const [readyFile, setReadyFile] = useState<ReadyFileState | null>(null);
+  const [canShareFiles, setCanShareFiles] = useState(false);
+  const [isSharingToPhotos, setIsSharingToPhotos] = useState(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const queueAbortRef = useRef<AbortController | null>(null);
+  const readyBlobUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
+    setCanShareFiles(detectCanFileShare());
     try {
       const savedTheme = localStorage.getItem(THEME_KEY);
       if (savedTheme === "light") {
@@ -219,6 +238,7 @@ export default function HomePage() {
 
       setIsChecking(true);
       setInfo(null);
+      setReadyFile(null);
       setToast(null);
       setSelectedQuality("best");
 
@@ -273,8 +293,14 @@ export default function HomePage() {
       targetFolderName?: string;
     };
     signal: AbortSignal;
-  }): Promise<{ downloadUrl: string; filename: string; revokeAfter?: boolean }> => {
+  }): Promise<{
+    downloadUrl: string;
+    filename: string;
+    blob?: Blob;
+    revokeAfter?: boolean;
+  }> => {
     const jobId = makeJobId();
+    const iosDevice = detectIosDevice();
     const defaultFilename = `${sanitizeFolderOrFilePart(params.title, "download")}.${
       params.type === "audio" ? "mp3" : "mp4"
     }`;
@@ -298,6 +324,9 @@ export default function HomePage() {
         type: params.type,
         title: params.title,
       });
+      if (iosDevice) {
+        qs.set("preferH264", "1");
+      }
       if (params.playlist) {
         qs.set("playlist", "1");
       }
@@ -329,11 +358,17 @@ export default function HomePage() {
         throw new Error(message);
       }
 
-      const blob = await res.blob();
-      const objectUrl = URL.createObjectURL(blob);
+      const rawBlob = await res.blob();
+      const mimeType = params.type === "audio" ? "audio/mpeg" : "video/mp4";
+      const typedBlob =
+        rawBlob.type === mimeType
+          ? rawBlob
+          : new Blob([rawBlob], { type: mimeType });
+      const objectUrl = URL.createObjectURL(typedBlob);
       return {
         downloadUrl: objectUrl,
         filename: defaultFilename,
+        blob: typedBlob,
         revokeAfter: true,
       };
     }
@@ -373,6 +408,7 @@ export default function HomePage() {
           type: params.type,
           id: jobId,
           title: params.title,
+          preferH264: iosDevice,
           playlist: params.playlist ?? false,
           playlistItems: params.playlistItems,
           height:
@@ -563,8 +599,48 @@ export default function HomePage() {
     }
   };
 
+  const handleShareToPhotos = async () => {
+    if (!readyFile || isSharingToPhotos) return;
+    setIsSharingToPhotos(true);
+    try {
+      let blob = readyFile.blob;
+      if (!blob) {
+        const res = await fetch(readyFile.downloadUrl);
+        if (!res.ok) throw new Error("Download link expired. Please download again.");
+        blob = await res.blob();
+      }
+      const mimeType = readyFile.type === "audio" ? "audio/mpeg" : "video/mp4";
+      const file = new File([blob], readyFile.filename, { type: mimeType });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: readyFile.filename,
+        });
+      } else {
+        triggerBrowserAnchorDownload(readyFile.downloadUrl, readyFile.filename);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        // User dismissed iOS share sheet
+        return;
+      }
+      showToast(
+        "error",
+        err instanceof Error ? err.message : "Could not open Share Sheet. Tap Save File instead.",
+      );
+    } finally {
+      setIsSharingToPhotos(false);
+    }
+  };
+
   const handleDownload = async (options: DownloadTriggerOptions) => {
     if (!info || !checkedUrl || isDownloading) return;
+
+    if (readyBlobUrlRef.current) {
+      URL.revokeObjectURL(readyBlobUrlRef.current);
+      readyBlobUrlRef.current = null;
+    }
+    setReadyFile(null);
 
     if (options.playlist && options.selectedEntries && options.selectedEntries.length > 0) {
       await runSequentialPlaylistDownload(
@@ -595,9 +671,22 @@ export default function HomePage() {
         eta: null,
       });
 
-      triggerBrowserAnchorDownload(prepared.downloadUrl, prepared.filename);
       if (prepared.revokeAfter) {
-        setTimeout(() => URL.revokeObjectURL(prepared.downloadUrl), 15_000);
+        readyBlobUrlRef.current = prepared.downloadUrl;
+      }
+
+      setReadyFile({
+        downloadUrl: prepared.downloadUrl,
+        filename: prepared.filename,
+        type: options.type,
+        blob: prepared.blob,
+      });
+
+      // On non-iOS browsers (Desktop & Android), auto-trigger the download immediately.
+      // On iOS Safari, async programmatic clicks after >5s are ignored or open inline video,
+      // so the user taps the prominent "Save File" or "Save to iPhone Photos" button with a fresh gesture.
+      if (!detectIosDevice()) {
+        triggerBrowserAnchorDownload(prepared.downloadUrl, prepared.filename);
       }
 
       pushHistory({
@@ -608,7 +697,12 @@ export default function HomePage() {
         timestamp: Date.now(),
       });
 
-      showToast("success", `Downloading: ${prepared.filename}`);
+      showToast(
+        "success",
+        detectIosDevice()
+          ? `Ready! Tap "Save to iPhone Photos" or "Save File" below.`
+          : `Downloading: ${prepared.filename}`,
+      );
     } catch (err) {
       if (!abortController.signal.aborted) {
         showToast(
@@ -722,6 +816,11 @@ export default function HomePage() {
               isDownloading={isDownloading}
               activeDownloadType={activeDownloadType}
               progress={progress}
+              readyFile={readyFile}
+              onShareToPhotos={
+                canShareFiles ? () => void handleShareToPhotos() : undefined
+              }
+              isSharingToPhotos={isSharingToPhotos}
             />
           )}
         </div>
