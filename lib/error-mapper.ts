@@ -4,6 +4,32 @@ export interface MappedError {
   code: string;
 }
 
+export function getUpstreamRefusal(stderr: string): MappedError | undefined {
+  const lower = stderr.toLowerCase();
+  if (/\bhttp(?: error|\/[\d.]+)? 429\b|\b429 client error\b|too many requests/.test(lower)) {
+    return {
+      code: "SITE_RATE_LIMITED",
+      status: 503,
+      message: "The source website is rate-limiting this LinkDrop server. Try again later.",
+    };
+  }
+  if (/not a bot|captcha|ip has been blocked/.test(lower)) {
+    return {
+      code: "SITE_BLOCKED",
+      status: 503,
+      message: "The source website is blocking this LinkDrop server. If you host LinkDrop, open it on the computer or home network where it runs.",
+    };
+  }
+  if (/http error 403|403: forbidden|403 client error/.test(lower)) {
+    return {
+      code: "SITE_REFUSED",
+      status: 403,
+      message: "The source website refused access to this media. Check that the original link still plays.",
+    };
+  }
+  return undefined;
+}
+
 /**
  * Converts raw yt-dlp, ffmpeg, or runtime error output into a safe,
  * human-readable message without leaking file paths or stack traces.
@@ -91,28 +117,6 @@ export function mapError(rawError: unknown): MappedError {
     };
   }
 
-  // Site blocking server IP / bot checks / HTTP 429
-  if (
-    lower.includes("http error 429") ||
-    lower.includes("too many requests") ||
-    lower.includes("sign in to confirm you’re not a bot") ||
-    lower.includes("sign in to confirm you're not a bot") ||
-    lower.includes("not a bot") ||
-    lower.includes("captcha") ||
-    lower.includes("cloudflare") ||
-    lower.includes("blocked by") ||
-    lower.includes("ip has been blocked") ||
-    lower.includes("403: forbidden") ||
-    lower.includes("http error 403")
-  ) {
-    return {
-      code: "SITE_BLOCKED",
-      status: 503,
-      message:
-        "This website is temporarily blocking requests from this server's IP. For the best success rate, run the app locally on your computer or configure COOKIES_FILE / PROXY_URL in your environment.",
-    };
-  }
-
   // Geo-blocked
   if (
     lower.includes("not available in your country") ||
@@ -169,6 +173,9 @@ export function mapError(rawError: unknown): MappedError {
       message: "This video is private, removed, or no longer available.",
     };
   }
+
+  const refusal = getUpstreamRefusal(text);
+  if (refusal) return refusal;
 
   if (
     /failed to resolve|temporary failure in name resolution|name or service not known|getaddrinfo|enotfound|eai_again|network is unreachable|connection refused|connection reset by peer|certificate verify failed/.test(lower)

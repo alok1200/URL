@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { getConfig, logMessage } from "./config";
 import { discoverMediaFromWebpage } from "./fallback-extractor";
+import { getUpstreamRefusal } from "./error-mapper";
 import { getJobManager } from "./job-manager";
 import { sanitizeFilename } from "./sanitize";
 import { resolveRuntimeBinaries } from "./serverless-bins";
@@ -75,12 +76,13 @@ const NON_RETRYABLE_PATTERNS = [
 
 function isRetryableError(stderr: string): boolean {
   const lower = stderr.toLowerCase();
-  return !NON_RETRYABLE_PATTERNS.some((pattern) => lower.includes(pattern));
+  return !getUpstreamRefusal(stderr) && !NON_RETRYABLE_PATTERNS.some((pattern) => lower.includes(pattern));
 }
 
 function shouldAttemptWebpageFallback(stderr: string): boolean {
   const lower = stderr.toLowerCase();
   if (
+    getUpstreamRefusal(stderr) ||
     lower.includes("drm") ||
     lower.includes("widevine") ||
     lower.includes("playready") ||
@@ -346,27 +348,35 @@ function extractQualityOptions(formats: unknown): {
 function analyzeUrlPlaylistShape(rawUrl: string): {
   isStandalonePlaylist: boolean;
   embeddedPlaylistUrl: string | null;
+  singleVideoUrl: string | null;
   isInfiniteRadioMix: boolean;
 } {
   try {
     const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    const v = parsed.searchParams.get("v");
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    const isShortLink = host === "youtu.be";
+    const isYoutube = isShortLink || host === "youtube.com" || host.endsWith(".youtube.com");
+    const videoId = isShortLink ? parsed.pathname.split("/")[1] : parsed.searchParams.get("v");
     const list = parsed.searchParams.get("list");
-    const isInfiniteRadioMix = Boolean(list && list.startsWith("RD"));
+    const isInfiniteRadioMix = Boolean(isYoutube && list?.startsWith("RD"));
 
-    if (v && list && (host.includes("youtube.com") || host.includes("youtu.be"))) {
+    if (isYoutube && videoId && list) {
+      const singleVideoUrl = new URL(parsed);
+      for (const param of ["list", "index", "start_radio"]) {
+        singleVideoUrl.searchParams.delete(param);
+      }
       return {
         isStandalonePlaylist: false,
         embeddedPlaylistUrl: isInfiniteRadioMix
           ? rawUrl
           : `https://www.youtube.com/playlist?list=${encodeURIComponent(list)}`,
+        singleVideoUrl: singleVideoUrl.toString(),
         isInfiniteRadioMix,
       };
     }
 
     if (
-      !v &&
+      !videoId &&
       (parsed.pathname.includes("/playlist") ||
         parsed.pathname.includes("/sets/") ||
         parsed.pathname.includes("/album/") ||
@@ -375,6 +385,7 @@ function analyzeUrlPlaylistShape(rawUrl: string): {
       return {
         isStandalonePlaylist: true,
         embeddedPlaylistUrl: null,
+        singleVideoUrl: null,
         isInfiniteRadioMix,
       };
     }
@@ -385,6 +396,7 @@ function analyzeUrlPlaylistShape(rawUrl: string): {
   return {
     isStandalonePlaylist: false,
     embeddedPlaylistUrl: null,
+    singleVideoUrl: null,
     isInfiniteRadioMix: false,
   };
 }
@@ -730,6 +742,9 @@ export async function getMediaInfo(url: string, requestSignal?: AbortSignal): Pr
       ? ["--flat-playlist", "--playlist-items", "1:200"]
       : ["--flat-playlist"];
     const plResult = await inspect(url, flatArgs);
+    if (getUpstreamRefusal(plResult.stderr) && !hasInfoJson(plResult.stdout)) {
+      throw new Error(plResult.stderr);
+    }
     if (hasInfoJson(plResult.stdout)) {
       const parsed = JSON.parse(plResult.stdout) as Record<string, unknown>;
       return parseYtDlpInfoJson(parsed, url, true);
@@ -737,43 +752,59 @@ export async function getMediaInfo(url: string, requestSignal?: AbortSignal): Pr
   }
 
   // Case 2: Video URL that ALSO carries a playlist parameter (e.g. watch?v=...&list=PL... or RD...)
-  if (shape.embeddedPlaylistUrl) {
+  if (shape.singleVideoUrl && shape.embeddedPlaylistUrl) {
     const flatArgs = shape.isInfiniteRadioMix
       ? ["--yes-playlist", "--flat-playlist", "--playlist-items", "1:200"]
       : ["--yes-playlist", "--flat-playlist"];
 
-    const [videoRes, plRes] = await Promise.all([
-      inspect(url, ["--no-playlist"]),
-      inspect(shape.embeddedPlaylistUrl, flatArgs).catch(() => null),
-    ]);
+    const playlistAbort = new AbortController();
+    const playlistSignal = AbortSignal.any([signal, playlistAbort.signal, AbortSignal.timeout(15_000)]);
+    const playlistResult = runYtDlpInfoWithArgs(shape.embeddedPlaylistUrl, flatArgs, [], playlistSignal)
+      .catch(() => null);
 
-    if (hasInfoJson(videoRes.stdout)) {
-      const parsedVideo = JSON.parse(videoRes.stdout) as Record<string, unknown>;
-      const videoInfo = parseYtDlpInfoJson(parsedVideo, url, false);
+    try {
+      const videoRes = await inspect(shape.singleVideoUrl, ["--no-playlist"]);
+      if (!hasInfoJson(videoRes.stdout) && getUpstreamRefusal(videoRes.stderr)) {
+        throw new Error(videoRes.stderr);
+      }
 
+      const plRes = await playlistResult;
+      let parsedPlaylist: Record<string, unknown> | null = null;
       if (plRes && hasInfoJson(plRes.stdout)) {
         try {
-          const parsedPl = JSON.parse(plRes.stdout) as Record<string, unknown>;
-          const entries = extractPlaylistEntries(parsedPl.entries, shape.embeddedPlaylistUrl);
-          if (entries.length > 1) {
-            return {
-              ...videoInfo,
-              isPlaylist: true,
-              isStandalonePlaylist: false,
-              playlistTitle:
-                typeof parsedPl.title === "string" && parsedPl.title.trim()
-                  ? parsedPl.title.trim()
-                  : "Playlist",
-              playlistCount: entries.length,
-              entries,
-            };
-          }
+          parsedPlaylist = JSON.parse(plRes.stdout) as Record<string, unknown>;
         } catch {
-          // Ignore playlist enrichment error and return single video info
+          // An invalid mix response should not prevent the video from loading.
         }
+      }
+      const entries = extractPlaylistEntries(parsedPlaylist?.entries, shape.embeddedPlaylistUrl);
+
+      if (!hasInfoJson(videoRes.stdout)) {
+        if (parsedPlaylist && entries.length > 1) {
+          return parseYtDlpInfoJson(parsedPlaylist, shape.embeddedPlaylistUrl, true);
+        }
+        throw new Error(videoRes.stderr || "yt-dlp failed to fetch media info");
+      }
+
+      const parsedVideo = JSON.parse(videoRes.stdout) as Record<string, unknown>;
+      const videoInfo = parseYtDlpInfoJson(parsedVideo, url, false);
+      if (entries.length > 1) {
+        return {
+          ...videoInfo,
+          isPlaylist: true,
+          isStandalonePlaylist: false,
+          playlistTitle:
+            typeof parsedPlaylist?.title === "string" && parsedPlaylist.title.trim()
+              ? parsedPlaylist.title.trim()
+              : "Playlist",
+          playlistCount: entries.length,
+          entries,
+        };
       }
 
       return videoInfo;
+    } finally {
+      playlistAbort.abort();
     }
   }
 
@@ -1143,9 +1174,8 @@ export async function downloadMedia(params: {
   });
 
   const shape = analyzeUrlPlaylistShape(url);
-  // If user requested full playlist on a watch?v=...&list=... URL, use the canonical playlist URL
   const effectiveUrl =
-    playlist && shape.embeddedPlaylistUrl ? shape.embeddedPlaylistUrl : url;
+    (playlist ? shape.embeddedPlaylistUrl : shape.singleVideoUrl) ?? url;
 
   const expectedExt = type === "audio" ? "mp3" : "mp4";
   const outputTemplate = playlist

@@ -165,7 +165,7 @@ This project includes [vercel.json](vercel.json) and automatic serverless runtim
 
 ## Troubleshooting
 
-- **"Site is temporarily blocking requests from this server's IP"**: Cloud/datacenter IPs are often rate-limited by platforms like YouTube. Run the app locally on your computer, or configure `COOKIES_FILE` (exported from your own browser session) or `PROXY_URL`.
+- **"The source website is blocking this LinkDrop server"**: Verify the same public link using LinkDrop on your computer. To use that backend from your phone, connect both devices to the same Wi-Fi and open `http://<computer-LAN-IP>:3000` on the phone. For a hosted frontend, set `NEXT_PUBLIC_API_BASE_URL` to an HTTPS backend you operate and have verified can access the source. LinkDrop stops retrying when the source has declined the request.
 - **"yt-dlp or FFmpeg is not installed"**: Verify `yt-dlp --version` and `ffmpeg -version` work in your terminal, or set `YTDLP_PATH` / `FFMPEG_PATH` in `.env`.
 - **Running tests**:
   ```bash

@@ -14,6 +14,7 @@ services:
       - DOWNLOAD_TIMEOUT_SEC=${DOWNLOAD_TIMEOUT_SEC:-300}
       - COOKIES_FILE=${COOKIES_FILE:-}
       - PROXY_URL=${PROXY_URL:-}
+      - CORS_ORIGIN=${CORS_ORIGIN:-*}
       - LOG_LEVEL=${LOG_LEVEL:-error}
     restart: unless-stopped
     # Uncomment below to mount your own cookies.txt file:

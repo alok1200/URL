@@ -27,12 +27,20 @@ describe("mapError", () => {
     expect(res.status).toBe(403);
   });
 
-  it("maps site IP blocking / bot checks with local/cookies/proxy guidance", () => {
+  it("maps an explicit bot check to a server block", () => {
     const res = mapError("ERROR: Sign in to confirm you're not a bot");
     expect(res.code).toBe("SITE_BLOCKED");
     expect(res.status).toBe(503);
-    expect(res.message).toContain("locally");
-    expect(res.message).toContain("COOKIES_FILE");
+    expect(res.message).toContain("home network");
+  });
+
+  it.each([
+    ["HTTP Error 429: Too Many Requests", "SITE_RATE_LIMITED", 503],
+    ["HTTP Error 403: Forbidden", "SITE_REFUSED", 403],
+    ["HTTP Error 403: Login required", "LOGIN_REQUIRED", 403],
+    ["Unsupported URL: https://customer.cloudflarestream.com/", "UNSUPPORTED_SITE", 400],
+  ])("distinguishes upstream responses such as %s", (error, code, status) => {
+    expect(mapError(error)).toMatchObject({ code, status });
   });
 
   it("maps unsupported sites", () => {
