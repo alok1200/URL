@@ -53,6 +53,15 @@ describe("mapError", () => {
     expect(res.status).toBe(413);
   });
 
+  it.each([
+    ["ERROR: [youtube] Unable to download API page: Failed to resolve 'www.youtube.com'", "UPSTREAM_CONNECTION_FAILED", 502],
+    ["ERROR: [youtube:truncated_id] Incomplete YouTube ID abc", "INVALID_URL", 400],
+    ["yt-dlp: error: no such option: --js-runtimes", "OUTDATED_YTDLP", 503],
+    ["WARNING: [youtube] No supported JavaScript runtime could be found. ERROR: [youtube] No video formats found", "YOUTUBE_RUNTIME_ERROR", 503],
+  ])("diagnoses %s", (error, code, status) => {
+    expect(mapError(error)).toMatchObject({ code, status });
+  });
+
   it("never exposes raw server file paths in fallback errors", () => {
     const res = mapError("Unexpected crash at /var/app/secret/path/file.ts:42");
     expect(res.code).toBe("DOWNLOAD_ERROR");

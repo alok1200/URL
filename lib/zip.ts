@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { once } from "node:events";
+import { finished } from "node:stream/promises";
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -38,6 +39,7 @@ const UINT32_MAX = 0xffffffffn;
 const UINT16_MAX = 0xffff;
 
 async function writeBuffer(stream: fs.WriteStream, buf: Buffer): Promise<void> {
+  if (stream.errored) throw stream.errored;
   if (!stream.write(buf)) {
     await once(stream, "drain");
   }
@@ -50,8 +52,11 @@ async function writeBuffer(stream: fs.WriteStream, buf: Buffer): Promise<void> {
 export async function createZipFromFiles(
   files: ZipInputFile[],
   outputZipPath: string,
+  signal?: AbortSignal,
 ): Promise<number> {
-  const out = fs.createWriteStream(outputZipPath);
+  const out = fs.createWriteStream(outputZipPath, { signal });
+  // Observe errors during the CRC read, when no writes are pending.
+  const done = finished(out).catch((err: unknown) => err);
   const centralEntries: CentralEntry[] = [];
   let offset = 0n;
 
@@ -64,15 +69,9 @@ export async function createZipFromFiles(
 
       // First pass CRC32 stream calculation (fast sequential read, ~64KB chunks)
       let crc = 0;
-      await new Promise<void>((resolve, reject) => {
-        const rs = fs.createReadStream(file.diskPath);
-        rs.on("data", (chunk: Buffer | string) => {
-          const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-          crc = updateCrc32(crc, buf);
-        });
-        rs.on("end", () => resolve());
-        rs.on("error", reject);
-      });
+      for await (const chunk of fs.createReadStream(file.diskPath, { signal })) {
+        crc = updateCrc32(crc, chunk);
+      }
 
       const useZip64Local = fileSize >= UINT32_MAX;
       const localExtra = useZip64Local ? Buffer.alloc(20) : Buffer.alloc(0);
@@ -111,18 +110,9 @@ export async function createZipFromFiles(
       offset += BigInt(localHeader.length + nameBytes.length + localExtra.length);
 
       // Stream file contents directly to output zip
-      await new Promise<void>((resolve, reject) => {
-        const rs = fs.createReadStream(file.diskPath);
-        rs.on("data", (chunk: Buffer | string) => {
-          const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-          if (!out.write(buf)) {
-            rs.pause();
-            out.once("drain", () => rs.resume());
-          }
-        });
-        rs.on("end", () => resolve());
-        rs.on("error", reject);
-      });
+      for await (const chunk of fs.createReadStream(file.diskPath, { signal })) {
+        await writeBuffer(out, chunk);
+      }
       offset += fileSize;
 
       centralEntries.push({
@@ -249,13 +239,14 @@ export async function createZipFromFiles(
     await writeBuffer(out, eocd);
     offset += 22n;
 
-    await new Promise<void>((resolve, reject) => {
-      out.end((err?: Error | null) => (err ? reject(err) : resolve()));
-    });
+    out.end();
+    const writeError = await done;
+    if (writeError) throw writeError;
 
     return Number(offset);
   } catch (err) {
     out.destroy();
+    await done;
     throw err;
   }
 }

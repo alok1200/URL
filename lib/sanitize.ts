@@ -1,4 +1,4 @@
-const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 /**
  * Sanitizes a media title into a cross-platform safe filename (Windows, macOS, Linux).
@@ -9,6 +9,7 @@ export function sanitizeFilename(rawTitle: string | undefined, extension: string
   let base = (rawTitle || "download")
     // Normalize unicode to NFC
     .normalize("NFC")
+    .replace(/[\uD800-\uDFFF]/gu, "")
     // Remove control characters
     .replace(/[\x00-\x1f\x7f]/g, "")
     // Replace illegal filesystem characters across Windows/macOS/Linux
@@ -22,10 +23,15 @@ export function sanitizeFilename(rawTitle: string | undefined, extension: string
     base = "download";
   }
 
-  // Keep filename comfortably under 255 bytes across UTF-8 filesystems
-  if (base.length > 120) {
-    base = base.slice(0, 120).replace(/[\s.]+$/g, "");
+  // Leave room for the extension within a 255-byte filename.
+  let truncated = "";
+  let byteLength = cleanExt.length + 1;
+  for (const character of base) {
+    byteLength += Buffer.byteLength(character);
+    if (byteLength > 255 || truncated.length + character.length > 120) break;
+    truncated += character;
   }
+  base = truncated.replace(/[\s.]+$/g, "");
 
   return `${base || "download"}.${cleanExt}`;
 }

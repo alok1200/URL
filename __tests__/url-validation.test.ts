@@ -68,6 +68,36 @@ describe("validateUrlSyntax", () => {
     ).toBe("https://www.instagram.com/reel/ABC123/");
   });
 
+  it("preserves trailing characters in a URL pasted on its own", () => {
+    const signedUrl = "https://example.com/video.mp4?token=abc.";
+    expect(validateUrlSyntax(signedUrl).normalizedUrl).toBe(signedUrl);
+  });
+
+  it.each([
+    "https://www.youtube.com/",
+    "youtube.com",
+    "https://m.youtube.com/watch?si=tracking",
+    "https://www.youtube.com/playlist",
+    "https://www.youtube.com/shorts",
+    "https://youtu.be/",
+  ])("asks for the full YouTube link when given %s", (url) => {
+    expect(validateUrlSyntax(url)).toMatchObject({
+      valid: false,
+      code: "INVALID_URL",
+      error: expect.stringContaining("full link"),
+    });
+  });
+
+  it.each([
+    "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+    "https://youtu.be/aqz-KE-bpKQ?si=tracking",
+    "https://www.youtube.com/shorts/aqz-KE-bpKQ",
+    "https://www.youtube.com/playlist?list=PL123",
+    "https://www.youtube.com/@example/videos",
+  ])("keeps complete YouTube links such as %s", (url) => {
+    expect(validateUrlSyntax(url)).toMatchObject({ valid: true, normalizedUrl: url });
+  });
+
   it("rejects flag-like inputs starting with a hyphen", () => {
     expect(validateUrlSyntax("--exec=whoami").valid).toBe(false);
     expect(validateUrlSyntax("-f best https://example.com").valid).toBe(false);

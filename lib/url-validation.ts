@@ -135,6 +135,7 @@ function extractCandidateUrl(rawInput: string): string | null {
   // If input contains an explicit http(s):// link inside share text, extract it
   const embeddedHttp = trimmed.match(/https?:\/\/[^\s<>"'`]+/i);
   if (embeddedHttp?.[0]) {
+    if (embeddedHttp[0] === trimmed) return trimmed;
     // Strip trailing punctuation commonly attached in chat/share messages
     return embeddedHttp[0].replace(/[),.;!?]+$/, "");
   }
@@ -247,6 +248,19 @@ export function validateUrlSyntax(rawUrl: string): UrlValidationResult {
         valid: false,
         code: "BLOCKED_HOST",
         error: "Links pointing to local or private IP addresses are not allowed.",
+      };
+    }
+  }
+
+  if (bareHost === "youtube.com" || bareHost.endsWith(".youtube.com") || bareHost === "youtu.be") {
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    const watchWithoutVideo = pathname === "/watch" && !parsed.searchParams.get("v")?.trim();
+    const playlistWithoutId = pathname === "/playlist" && !parsed.searchParams.get("list")?.trim();
+    if (!pathname || watchWithoutVideo || playlistWithoutId || ["/shorts", "/live", "/embed"].includes(pathname)) {
+      return {
+        valid: false,
+        code: "INVALID_URL",
+        error: "Paste the full link to a YouTube video or playlist. You can copy it using Share on YouTube.",
       };
     }
   }

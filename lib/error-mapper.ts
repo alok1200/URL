@@ -17,6 +17,10 @@ export function mapError(rawError: unknown): MappedError {
         : "";
   const lower = text.toLowerCase();
 
+  if ((rawError instanceof Error && rawError.name === "AbortError") || lower === "download cancelled") {
+    return { code: "CANCELLED", status: 499, message: "Download cancelled." };
+  }
+
   // Binary missing
   if (lower.includes("enoent") && (lower.includes("yt-dlp") || lower.includes("spawn yt-dlp"))) {
     return {
@@ -30,6 +34,14 @@ export function mapError(rawError: unknown): MappedError {
       code: "MISSING_FFMPEG",
       status: 503,
       message: "FFmpeg is required for video merging and MP3 conversion, but it is not installed on this server.",
+    };
+  }
+
+  if (/no such option|unrecognized arguments/.test(lower) && lower.includes("--js-runtimes")) {
+    return {
+      code: "OUTDATED_YTDLP",
+      status: 503,
+      message: "The server’s yt-dlp version is too old. Update yt-dlp and try again.",
     };
   }
 
@@ -155,6 +167,37 @@ export function mapError(rawError: unknown): MappedError {
       code: "UNAVAILABLE",
       status: 404,
       message: "This video is private, removed, or no longer available.",
+    };
+  }
+
+  if (
+    /failed to resolve|temporary failure in name resolution|name or service not known|getaddrinfo|enotfound|eai_again|network is unreachable|connection refused|connection reset by peer|certificate verify failed/.test(lower)
+  ) {
+    return {
+      code: "UPSTREAM_CONNECTION_FAILED",
+      status: 502,
+      message: "The download server could not connect to this website. Try again in a moment.",
+    };
+  }
+
+  if (
+    lower.includes("no supported javascript runtime") ||
+    lower.includes("challenge solver script distribution") ||
+    lower.includes("js challenge provider") ||
+    lower.includes("challenge solving failed")
+  ) {
+    return {
+      code: "YOUTUBE_RUNTIME_ERROR",
+      status: 503,
+      message: "The server’s YouTube extractor needs an update. Update yt-dlp and check its JavaScript setup.",
+    };
+  }
+
+  if (/incomplete youtube id|incomplete youtube url|this url does not have a video id/.test(lower)) {
+    return {
+      code: "INVALID_URL",
+      status: 400,
+      message: "Paste the full link to a YouTube video or playlist. You can copy it using Share on YouTube.",
     };
   }
 

@@ -24,13 +24,8 @@ import { type AudioBitrateOption } from "@/components/QualitySelect";
 import { Toast, type ToastMessage } from "@/components/Toast";
 
 // Minimal File System Access API types for Chromium desktop folder downloads
-interface FileSystemWritableStreamLike {
-  write(data: BufferSource | Blob | string): Promise<void>;
-  close(): Promise<void>;
-}
-
 interface FileSystemFileHandleLike {
-  createWritable(): Promise<FileSystemWritableStreamLike>;
+  createWritable(): Promise<FileSystemWritableFileStream>;
 }
 
 interface FileSystemDirectoryHandleLike {
@@ -115,20 +110,11 @@ async function streamUrlToFileHandle(
     throw new Error("Failed to read prepared media stream");
   }
 
-  const writable = await fileHandle.createWritable();
-  const reader = res.body.getReader();
-
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        await writable.write(value);
-      }
-    }
-    await writable.close();
+    const writable = await fileHandle.createWritable();
+    await res.body.pipeTo(writable, { signal });
   } catch (err) {
-    await writable.close().catch(() => {});
+    await res.body.cancel().catch(() => {});
     throw err;
   }
 }
@@ -156,6 +142,7 @@ export default function HomePage() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const queueAbortRef = useRef<AbortController | null>(null);
   const readyBlobUrlRef = useRef<string | null>(null);
+  const savePlaylistItemRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     setCanShareFiles(detectCanFileShare());
@@ -185,6 +172,7 @@ export default function HomePage() {
     return () => {
       eventSourceRef.current?.close();
       queueAbortRef.current?.abort();
+      if (readyBlobUrlRef.current) URL.revokeObjectURL(readyBlobUrlRef.current);
     };
   }, []);
 
@@ -237,6 +225,10 @@ export default function HomePage() {
       if (!linkToCheck) return;
 
       setIsChecking(true);
+      if (readyBlobUrlRef.current) {
+        URL.revokeObjectURL(readyBlobUrlRef.current);
+        readyBlobUrlRef.current = null;
+      }
       setInfo(null);
       setReadyFile(null);
       setToast(null);
@@ -316,14 +308,14 @@ export default function HomePage() {
       targetFolderName: params.queueMeta?.targetFolderName,
     });
 
-    // On stateless serverless hosts (e.g. Vercel without an external API_BASE),
-    // run preparation + streaming inside a single GET invocation so /tmp is shared.
-    if (info?.serverless && !API_BASE) {
+    // A serverless backend needs to prepare and stream the file in one invocation.
+    if (info?.serverless) {
       const qs = new URLSearchParams({
         url: params.targetUrl,
         type: params.type,
         title: params.title,
       });
+      if (params.targetUrl !== checkedUrl) qs.set("referer", checkedUrl);
       if (iosDevice) {
         qs.set("preferH264", "1");
       }
@@ -358,17 +350,12 @@ export default function HomePage() {
         throw new Error(message);
       }
 
-      const rawBlob = await res.blob();
-      const mimeType = params.type === "audio" ? "audio/mpeg" : "video/mp4";
-      const typedBlob =
-        rawBlob.type === mimeType
-          ? rawBlob
-          : new Blob([rawBlob], { type: mimeType });
-      const objectUrl = URL.createObjectURL(typedBlob);
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
       return {
         downloadUrl: objectUrl,
         filename: defaultFilename,
-        blob: typedBlob,
+        blob,
         revokeAfter: true,
       };
     }
@@ -380,6 +367,7 @@ export default function HomePage() {
     eventSourceRef.current = es;
 
     es.onmessage = (event) => {
+      if (eventSourceRef.current !== es) return;
       try {
         const payload = JSON.parse(event.data) as ClientProgressState;
         setProgress({
@@ -460,6 +448,11 @@ export default function HomePage() {
   ) => {
     if (!info || !checkedUrl || entriesToDownload.length === 0) return;
 
+    const abortController = new AbortController();
+    queueAbortRef.current = abortController;
+    setIsDownloading(true);
+    setActiveDownloadType(type);
+
     const pickerWin = window as DirectoryPickerWindow;
     let targetDirHandle: FileSystemDirectoryHandleLike | null = null;
     let folderDisplayName: string | undefined;
@@ -476,18 +469,15 @@ export default function HomePage() {
       } catch (err) {
         // User cancelled the native folder picker dialog — abort cleanly
         if (err instanceof DOMException && err.name === "AbortError") {
+          queueAbortRef.current = null;
+          setIsDownloading(false);
+          setActiveDownloadType(null);
           return;
         }
         // Fallback to normal one-by-one browser downloads if folder access isn't permitted
         targetDirHandle = null;
       }
     }
-
-    const abortController = new AbortController();
-    queueAbortRef.current = abortController;
-
-    setIsDownloading(true);
-    setActiveDownloadType(type);
 
     const total = entriesToDownload.length;
     const padWidth = Math.max(2, String(total).length);
@@ -526,25 +516,30 @@ export default function HomePage() {
               : null,
           );
 
-          if (targetDirHandle) {
-            const fileHandle = await targetDirHandle.getFileHandle(
-              prepared.filename,
-              { create: true },
-            );
-            await streamUrlToFileHandle(
-              prepared.downloadUrl,
-              fileHandle,
-              abortController.signal,
-            );
-          } else {
-            triggerBrowserAnchorDownload(prepared.downloadUrl, prepared.filename);
-            if (i < total - 1) {
-              await new Promise((r) => setTimeout(r, 900));
+          try {
+            if (targetDirHandle) {
+              const fileHandle = await targetDirHandle.getFileHandle(prepared.filename, { create: true });
+              await streamUrlToFileHandle(prepared.downloadUrl, fileHandle, abortController.signal);
+            } else {
+              // Each Save link uses a fresh user gesture in browsers without folder access.
+              const signal = abortController.signal;
+              signal.throwIfAborted();
+              setReadyFile({ ...prepared, type });
+              await new Promise<void>((resolve, reject) => {
+                const onAbort = () => reject(signal.reason);
+                signal.addEventListener("abort", onAbort, { once: true });
+                savePlaylistItemRef.current = () => {
+                  signal.removeEventListener("abort", onAbort);
+                  resolve();
+                };
+              });
             }
-          }
-
-          if (prepared.revokeAfter) {
-            setTimeout(() => URL.revokeObjectURL(prepared.downloadUrl), 15_000);
+          } finally {
+            savePlaylistItemRef.current = null;
+            setReadyFile(null);
+            if (prepared.revokeAfter) {
+              setTimeout(() => URL.revokeObjectURL(prepared.downloadUrl), 15_000);
+            }
           }
 
           succeeded += 1;
@@ -601,6 +596,7 @@ export default function HomePage() {
 
   const handleShareToPhotos = async () => {
     if (!readyFile || isSharingToPhotos) return;
+    const onSaved = savePlaylistItemRef.current;
     setIsSharingToPhotos(true);
     try {
       let blob = readyFile.blob;
@@ -608,6 +604,11 @@ export default function HomePage() {
         const res = await fetch(readyFile.downloadUrl);
         if (!res.ok) throw new Error("Download link expired. Please download again.");
         blob = await res.blob();
+        setReadyFile((current) => current === readyFile ? { ...current, blob } : current);
+        if (navigator.userActivation?.isActive === false) {
+          showToast("success", "File is ready to share. Tap Share again.");
+          return;
+        }
       }
       const mimeType = readyFile.type === "audio" ? "audio/mpeg" : "video/mp4";
       const file = new File([blob], readyFile.filename, { type: mimeType });
@@ -619,6 +620,7 @@ export default function HomePage() {
       } else {
         triggerBrowserAnchorDownload(readyFile.downloadUrl, readyFile.filename);
       }
+      if (onSaved === savePlaylistItemRef.current) onSaved?.();
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         // User dismissed iOS share sheet
@@ -634,7 +636,7 @@ export default function HomePage() {
   };
 
   const handleDownload = async (options: DownloadTriggerOptions) => {
-    if (!info || !checkedUrl || isDownloading) return;
+    if (!info || !checkedUrl || isDownloading || queueAbortRef.current) return;
 
     if (readyBlobUrlRef.current) {
       URL.revokeObjectURL(readyBlobUrlRef.current);
@@ -700,7 +702,7 @@ export default function HomePage() {
       showToast(
         "success",
         detectIosDevice()
-          ? `Ready! Tap "Save to iPhone Photos" or "Save File" below.`
+          ? "Your download is ready. Tap Save File below."
           : `Downloading: ${prepared.filename}`,
       );
     } catch (err) {
@@ -817,6 +819,15 @@ export default function HomePage() {
               activeDownloadType={activeDownloadType}
               progress={progress}
               readyFile={readyFile}
+              onSaveFile={() => {
+                const onSaved = savePlaylistItemRef.current;
+                if (onSaved) {
+                  // Give the browser time to start the anchor download before changing items.
+                  setTimeout(() => {
+                    if (savePlaylistItemRef.current === onSaved) onSaved();
+                  }, 0);
+                }
+              }}
               onShareToPhotos={
                 canShareFiles ? () => void handleShareToPhotos() : undefined
               }

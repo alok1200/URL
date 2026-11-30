@@ -1,4 +1,8 @@
 import { spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+import { pipeline } from "node:stream/promises";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -77,15 +81,18 @@ async function downloadExecutable(url: string, destPath: string): Promise<void> 
   }
 
   const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
-  const res = await fetch(url, { redirect: "follow" });
-  if (!res.ok || !res.body) {
-    throw new Error(`Failed to download runtime binary (${res.status})`);
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel();
+      throw new Error(`Failed to download runtime binary (${res.status})`);
+    }
+    const source = Readable.fromWeb(res.body as unknown as NodeReadableStream<Uint8Array>);
+    await pipeline(source, createWriteStream(tmpPath, { mode: 0o755 }));
+    await fs.rename(tmpPath, destPath);
+  } finally {
+    await fs.rm(tmpPath, { force: true });
   }
-
-  const arrayBuffer = await res.arrayBuffer();
-  await fs.writeFile(tmpPath, Buffer.from(arrayBuffer));
-  await fs.chmod(tmpPath, 0o755);
-  await fs.rename(tmpPath, destPath);
 }
 
 /**
@@ -128,7 +135,7 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
       return cachedBinaries;
     }
 
-    if (process.platform !== "linux") {
+    if (process.platform !== "linux" || hasYtdlp) {
       return {
         ytdlpPath: cfg.ytdlpPath,
         ffmpegPath: resolvedFfmpeg,
@@ -138,15 +145,11 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
     const binDir = path.join(os.tmpdir(), "linkdrop-bin");
     await fs.mkdir(binDir, { recursive: true });
 
-    const arch = process.arch === "arm64" ? "arm64" : "x64";
-    const ytdlpDest = hasYtdlp ? cfg.ytdlpPath : path.join(binDir, "yt-dlp");
-
-    if (!hasYtdlp) {
-      const ytdlpAsset = arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
-      const ytdlpUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ytdlpAsset}`;
-      logMessage("info", "Bootstrapping standalone yt-dlp into /tmp for serverless runtime");
-      await downloadExecutable(ytdlpUrl, ytdlpDest);
-    }
+    const ytdlpDest = path.join(binDir, "yt-dlp");
+    const ytdlpAsset = process.arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
+    const ytdlpUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ytdlpAsset}`;
+    logMessage("info", "Bootstrapping standalone yt-dlp into /tmp for serverless runtime");
+    await downloadExecutable(ytdlpUrl, ytdlpDest);
 
     cachedBinaries = {
       ytdlpPath: ytdlpDest,
@@ -159,7 +162,6 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
   try {
     return await bootstrapPromise;
   } catch (err) {
-    bootstrapPromise = null;
     logMessage("error", "Serverless binary bootstrap failed", {
       error: err instanceof Error ? err.message : String(err),
     });
@@ -168,5 +170,7 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
       ytdlpPath: cfg.ytdlpPath,
       ffmpegPath: cfg.ffmpegPath,
     };
+  } finally {
+    bootstrapPromise = null;
   }
 }

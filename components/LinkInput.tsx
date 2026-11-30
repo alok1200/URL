@@ -81,7 +81,7 @@ export function LinkInput({
               className="w-full rounded-xl bg-transparent py-3.5 pl-11 pr-24 text-sm text-zinc-900 outline-none placeholder:text-zinc-400 disabled:cursor-not-allowed disabled:opacity-60 sm:text-base dark:text-zinc-100 dark:placeholder:text-zinc-500"
             />
             <div className="absolute right-1.5 flex items-center gap-1">
-              {url && !isChecking && (
+              {url && !isChecking && !disabled && (
                 <button
                   type="button"
                   onClick={() => onChange("")}

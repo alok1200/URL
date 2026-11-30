@@ -75,6 +75,7 @@ interface ResultCardProps {
   activeDownloadType: "video" | "audio" | null;
   progress: ClientProgressState | null;
   readyFile?: ReadyFileState | null;
+  onSaveFile?: () => void;
   onShareToPhotos?: () => void;
   isSharingToPhotos?: boolean;
 }
@@ -129,6 +130,7 @@ export function ResultCard({
   activeDownloadType,
   progress,
   readyFile,
+  onSaveFile,
   onShareToPhotos,
   isSharingToPhotos = false,
 }: ResultCardProps) {
@@ -334,14 +336,14 @@ export function ResultCard({
               <>
                 <FolderOpen className="h-3.5 w-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
                 <span>
-                  Desktop mode: Choose a folder once — each file downloads one-by-one into its own playlist subfolder.
+                  Choose a folder to save each file to a playlist subfolder.
                 </span>
               </>
             ) : (
               <>
                 <Smartphone className="h-3.5 w-3.5 shrink-0 text-indigo-400" aria-hidden="true" />
                 <span>
-                  Downloads each file one-by-one directly to your device (videos appear in Gallery, MP3s with cover art appear in Music).
+                  Tap Save File or Share for each item as it becomes ready.
                 </span>
               </>
             )}
@@ -496,7 +498,7 @@ export function ResultCard({
       )}
 
       {/* Ready-to-save action bar (essential on iOS Safari where async auto-clicks expire after 5s) */}
-      {!isDownloading && readyFile && (
+      {readyFile && (
         <div className="mt-5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 dark:border-emerald-400/25 dark:bg-emerald-500/15">
           <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-emerald-800 dark:text-emerald-200">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
@@ -506,6 +508,7 @@ export function ResultCard({
             <a
               href={readyFile.downloadUrl}
               download={readyFile.filename}
+              onClick={onSaveFile}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500"
             >
               <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -530,9 +533,11 @@ export function ResultCard({
               </button>
             )}
           </div>
-          <p className="mt-2 text-xs text-emerald-700/80 dark:text-emerald-300/80">
-            On iPhone / iPad: tap <strong>Save to iPhone Photos / Share</strong> → <strong>Save Video</strong> to put it directly into your Photos gallery, or tap <strong>Save File</strong> for Downloads.
-          </p>
+          {isDownloading && (
+            <p className="mt-2 text-xs text-emerald-700/80 dark:text-emerald-300/80">
+              Save or share this file to continue to the next item.
+            </p>
+          )}
         </div>
       )}
     </section>

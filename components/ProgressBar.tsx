@@ -33,7 +33,7 @@ const STAGE_LABELS: Record<ClientProgressState["stage"], string> = {
   merging: "Merging video & audio into MP4...",
   converting: "Converting audio & embedding cover art...",
   zipping: "Packaging playlist into ZIP archive...",
-  ready: "Saving file to your device...",
+  ready: "File ready",
   error: "Download failed",
 };
 
@@ -94,16 +94,6 @@ export function ProgressBar({
                   Total {overallQueuePercent}%
                 </span>
               )}
-              {onCancelQueue && (
-                <button
-                  type="button"
-                  onClick={onCancelQueue}
-                  className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-600 transition hover:bg-red-500/20 dark:text-red-300"
-                >
-                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                  Stop Queue
-                </button>
-              )}
             </div>
           </div>
 
@@ -141,6 +131,16 @@ export function ProgressBar({
               </span>
             )}
             {progress.speed && <span>{progress.speed}</span>}
+            {onCancelQueue && (
+              <button
+                type="button"
+                onClick={onCancelQueue}
+                className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-600 transition hover:bg-red-500/20 dark:text-red-300"
+              >
+                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                {progress.currentItem ? "Stop Queue" : "Cancel Download"}
+              </button>
+            )}
             {progress.eta && (
               <span className="text-zinc-500 dark:text-zinc-400">
                 ETA {progress.eta}

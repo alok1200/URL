@@ -48,13 +48,13 @@ export async function GET(request: Request) {
   const validation = await validateUrl(rawUrl);
   if (!validation.valid || !validation.normalizedUrl) {
     return NextResponse.json(
-      { error: validation.error ?? "Please enter a valid video or audio link." },
+      { error: validation.error ?? "Please enter a valid video or audio link.", code: validation.code },
       { status: 400, headers: CORS_HEADERS },
     );
   }
 
   try {
-    const info = await getMediaInfo(validation.normalizedUrl);
+    const info = await getMediaInfo(validation.normalizedUrl, request.signal);
     return NextResponse.json(info, { status: 200, headers: CORS_HEADERS });
   } catch (err) {
     const mapped = mapError(err);
@@ -64,6 +64,6 @@ export async function GET(request: Request) {
     });
     // Return 4xx/5xx with friendly message, never raw stack traces or paths
     const status = mapped.status >= 400 && mapped.status < 600 ? mapped.status : 400;
-    return NextResponse.json({ error: mapped.message }, { status, headers: CORS_HEADERS });
+    return NextResponse.json({ error: mapped.message, code: mapped.code }, { status, headers: CORS_HEADERS });
   }
 }

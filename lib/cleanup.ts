@@ -8,7 +8,11 @@ const DEFAULT_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours (allows long playlists
 
 const globalForCleanup = globalThis as typeof globalThis & {
   __umdSweepStarted?: boolean;
+  __umdTempDirs?: Set<string>;
 };
+
+const ownedTempDirs = (globalForCleanup.__umdTempDirs ??= new Set<string>());
+const JOB_DIR_PATTERN = /^job-[a-zA-Z0-9_-]+-[a-f0-9]{8}$/;
 
 /**
  * Ensures the base temp directory exists and starts the background sweep timer once.
@@ -28,7 +32,8 @@ export async function createJobTempDir(jobId: string): Promise<string> {
   const safeId = jobId.replace(/[^a-zA-Z0-9_-]/g, "");
   const suffix = crypto.randomBytes(4).toString("hex");
   const dir = path.join(baseDir, `job-${safeId || Date.now()}-${suffix}`);
-  await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(dir, { mode: 0o700 });
+  ownedTempDirs.add(dir);
   return dir;
 }
 
@@ -39,6 +44,7 @@ export async function cleanupPath(targetPath: string | undefined): Promise<void>
   if (!targetPath) return;
   try {
     await fs.rm(targetPath, { recursive: true, force: true });
+    ownedTempDirs.delete(targetPath);
   } catch (err) {
     logMessage("error", "Failed to clean up temp path", {
       error: err instanceof Error ? err.message : String(err),
@@ -47,7 +53,7 @@ export async function cleanupPath(targetPath: string | undefined): Promise<void>
 }
 
 /**
- * Removes any files or job directories in TEMP_DIR older than maxAgeMs (default 30 min).
+ * Removes old job directories left behind by a previous process.
  */
 export async function sweepOldTempFiles(maxAgeMs = DEFAULT_MAX_AGE_MS): Promise<number> {
   const baseDir = getConfig().tempDir;
@@ -58,7 +64,9 @@ export async function sweepOldTempFiles(maxAgeMs = DEFAULT_MAX_AGE_MS): Promise<
     const now = Date.now();
 
     for (const entry of entries) {
+      if (!entry.isDirectory() || !JOB_DIR_PATTERN.test(entry.name)) continue;
       const fullPath = path.join(baseDir, entry.name);
+      if (ownedTempDirs.has(fullPath)) continue;
       try {
         const stat = await fs.stat(fullPath);
         if (now - stat.mtimeMs > maxAgeMs) {
@@ -80,7 +88,7 @@ export async function sweepOldTempFiles(maxAgeMs = DEFAULT_MAX_AGE_MS): Promise<
 }
 
 /**
- * Starts the periodic 5-minute background sweep (once per process).
+ * Starts the periodic background sweep once per process.
  */
 export function startBackgroundSweep(): void {
   if (globalForCleanup.__umdSweepStarted) return;

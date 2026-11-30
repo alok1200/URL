@@ -83,6 +83,7 @@ function titleFromUrl(rawUrl: string): string {
 async function safeFetchWithRedirects(
   initialUrl: string,
   referer?: string,
+  signal?: AbortSignal,
 ): Promise<{
   response: Response;
   finalUrl: string;
@@ -90,14 +91,14 @@ async function safeFetchWithRedirects(
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    signal?.throwIfAborted();
     const check = await validateUrl(currentUrl);
     if (!check.valid || !check.normalizedUrl) {
       throw new Error(check.error || "Blocked redirect URL");
     }
     currentUrl = check.normalizedUrl;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15_000);
+    const deadline = AbortSignal.timeout(15_000);
 
     const headers: Record<string, string> = {
       Accept:
@@ -108,17 +109,12 @@ async function safeFetchWithRedirects(
       headers.Referer = referer;
     }
 
-    let res: Response;
-    try {
-      res = await fetch(currentUrl, {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+    const res = await fetch(currentUrl, {
+      method: "GET",
+      redirect: "manual",
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      headers,
+    });
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -161,6 +157,7 @@ function isMediaContentType(contentType: string): {
 async function tryDiscoverFromOembed(
   html: string,
   pageUrl: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const oembedMatch = html.match(
     /<link[^>]+type=["']application\/json\+oembed["'][^>]+href=["']([^"']+)["']/i,
@@ -176,7 +173,7 @@ async function tryDiscoverFromOembed(
       decodeHtmlAndJsEscapes(oembedMatch[1].trim()),
       pageUrl,
     ).toString();
-    const { response } = await safeFetchWithRedirects(oembedUrl, pageUrl);
+    const { response } = await safeFetchWithRedirects(oembedUrl, pageUrl, signal);
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       return null;
@@ -212,8 +209,9 @@ async function tryDiscoverFromOembed(
  */
 export async function discoverMediaFromWebpage(
   url: string,
+  signal?: AbortSignal,
 ): Promise<DiscoveredMedia | null> {
-  const { response, finalUrl } = await safeFetchWithRedirects(url);
+  const { response, finalUrl } = await safeFetchWithRedirects(url, undefined, signal);
   if (!response.ok) {
     response.body?.cancel().catch(() => {});
     return null;
@@ -423,7 +421,7 @@ export async function discoverMediaFromWebpage(
 
   // H. oEmbed fallback if no candidates found yet
   if (candidates.length === 0) {
-    const oembedSrc = await tryDiscoverFromOembed(rawHtml, finalUrl);
+    const oembedSrc = await tryDiscoverFromOembed(rawHtml, finalUrl, signal);
     if (oembedSrc) {
       pushCandidate(oembedSrc, "embed");
     }
