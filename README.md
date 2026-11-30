@@ -123,14 +123,23 @@ Video platforms change frequently, so keeping `yt-dlp` updated is essential:
 
 ---
 
-## Hosting Recommendations
+## Deploying to Vercel
 
-> **Note:** This app **does not** run on serverless platforms like **Vercel** or **Netlify**, because it requires long-running `yt-dlp` and `ffmpeg` child processes, local temporary disk storage, and streaming responses.
+This project includes [vercel.json](vercel.json) and automatic serverless runtime binary bootstrapping ([lib/serverless-bins.ts](lib/serverless-bins.ts)) so you can deploy to Vercel in two ways:
 
-Recommended hosting options (all support Docker):
-- **Local computer** (best reliability and speed)
-- **VPS** (Hetzner, DigitalOcean, Linode) with Docker Compose
-- **Railway**, **Render**, or **Fly.io** (deploy directly from the included `Dockerfile`)
+### Option A: Direct Vercel Deployment (Quickest)
+1. Push this repository to GitHub (or run `npx vercel --prod`).
+2. Import the repository at [vercel.com/new](https://vercel.com/new) and click **Deploy**.
+   - On the first cold request, the serverless runtime automatically downloads standalone Linux `yt-dlp` and `ffmpeg` binaries into `/tmp/linkdrop-bin` and streams downloads inside a single function invocation.
+   - **Vercel Platform Limits to Keep in Mind**: Vercel Hobby caps serverless functions at **60 seconds** and `/tmp` disk at **512 MB** (and cloud datacenter IPs may be rate-limited by YouTube without `PROXY_URL` / `COOKIES_FILE`). Short/medium videos and MP3s work directly, including one-by-one playlist queues where each item finishes within 60s.
+
+### Option B: Vercel Frontend + Docker Backend (Best for Multi-Hour 4K Videos)
+1. Deploy the included `Dockerfile` to **Railway**, **Render**, **Fly.io**, or a **VPS** (no 60s timeout or 512 MB `/tmp` cap).
+2. In your **Vercel Project → Settings → Environment Variables**, set:
+   ```env
+   NEXT_PUBLIC_API_BASE_URL=https://your-docker-backend.example.com
+   ```
+3. Redeploy on Vercel. Your Vercel UI will now use the persistent Docker backend with live SSE progress and unlimited file sizes/durations.
 
 ---
 
@@ -145,7 +154,9 @@ Recommended hosting options (all support Docker):
 
 ## Design Decisions & Scope
 
-- **Playlists**: Full playlist support is enabled. Direct playlist links (`/playlist?list=...`, SoundCloud `/sets/...`, albums) and video links inside playlists (`watch?v=...&list=...`) list all playlist items with checkboxes so you can download the entire playlist or selected tracks/videos packaged into a streaming `.zip` archive (ZIP64-capable for >4 GB bundles). Unavailable items inside a playlist are skipped (`--ignore-errors`) so the rest of the playlist finishes cleanly.
+- **Playlists (200+ items One-by-One)**:
+  - **Desktop / Laptop (Chromium browsers)**: Prompts you once to choose a folder (`showDirectoryPicker`), creates a subfolder named after the playlist, and downloads every selected video or song **one by one** straight into that folder (`001 - Title.mp4` / `.mp3`) with a live queue progress bar and Stop button.
+  - **Mobile (Android & iOS) / Safari / Firefox**: Downloads every selected video or song **one by one** as standard individual `.mp4` / `.mp3` files—with H.264+AAC `+faststart` for MP4 and embedded ID3 tags + JPEG cover art for MP3—so videos appear directly in your phone's **Gallery / Photos** and songs appear in your **Music / Songs** app.
 - **Retry strategy**: On transient extraction failures, `yt-dlp` retries once with `--force-ipv4 --no-cache-dir` before returning a friendly error.
 - **No DRM circumvention**: DRM-protected streams (Widevine, PlayReady, FairPlay) are explicitly rejected with a clear message.
 

@@ -5,6 +5,7 @@ import { getConfig, logMessage } from "./config";
 import { discoverMediaFromWebpage } from "./fallback-extractor";
 import { getJobManager } from "./job-manager";
 import { sanitizeFilename } from "./sanitize";
+import { resolveRuntimeBinaries } from "./serverless-bins";
 import { createZipFromFiles } from "./zip";
 
 export interface QualityOption {
@@ -19,6 +20,7 @@ export interface PlaylistEntryItem {
   title: string;
   duration: number | null;
   uploader: string | null;
+  url: string | null;
 }
 
 export type AudioBitrate = "320" | "192" | "128" | "96";
@@ -38,6 +40,7 @@ export interface MediaInfo {
   qualityOptions: QualityOption[];
   maxFilesizeMb: number;
   hasVideo: boolean;
+  serverless?: boolean;
 }
 
 export interface DownloadResult {
@@ -96,7 +99,7 @@ function shouldAttemptWebpageFallback(stderr: string): boolean {
   );
 }
 
-function buildOptionalArgs(): string[] {
+function buildOptionalArgs(resolvedFfmpegPath?: string): string[] {
   const cfg = getConfig();
   const args: string[] = [];
 
@@ -106,23 +109,26 @@ function buildOptionalArgs(): string[] {
   if (cfg.proxyUrl) {
     args.push("--proxy", cfg.proxyUrl);
   }
-  if (cfg.ffmpegPath && cfg.ffmpegPath !== "ffmpeg") {
-    args.push("--ffmpeg-location", cfg.ffmpegPath);
+  const ff = resolvedFfmpegPath || cfg.ffmpegPath;
+  if (ff && ff !== "ffmpeg") {
+    args.push("--ffmpeg-location", ff);
   }
 
   return args;
 }
 
-function buildSpawnEnv(): NodeJS.ProcessEnv {
+function buildSpawnEnv(extraDir?: string): NodeJS.ProcessEnv {
   const currentPath = process.env.PATH ?? "";
   if (process.platform === "win32") {
     return process.env;
   }
-  const extraDirs = ["/opt/homebrew/bin", "/usr/local/bin"];
+  const extraDirs = [extraDir, "/opt/homebrew/bin", "/usr/local/bin"].filter(
+    (d): d is string => Boolean(d),
+  );
   const parts = currentPath.split(":").filter(Boolean);
   for (const dir of extraDirs) {
     if (!parts.includes(dir)) {
-      parts.push(dir);
+      parts.unshift(dir);
     }
   }
   return {
@@ -144,13 +150,14 @@ function runBinary(
     signal?: AbortSignal;
     onLine?: (line: string) => void;
     collectStdout?: boolean;
+    extraPathDir?: string;
   },
 ): Promise<SpawnOutput> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
-      env: buildSpawnEnv(),
+      env: buildSpawnEnv(options.extraPathDir),
     });
 
     const collectStdout = options.collectStdout ?? true;
@@ -367,9 +374,21 @@ function analyzeUrlPlaylistShape(rawUrl: string): {
   };
 }
 
-function extractPlaylistEntries(rawEntries: unknown): PlaylistEntryItem[] {
+function extractPlaylistEntries(
+  rawEntries: unknown,
+  parentUrl?: string,
+): PlaylistEntryItem[] {
   if (!Array.isArray(rawEntries)) return [];
   const items: PlaylistEntryItem[] = [];
+  let isYoutubeParent = false;
+  try {
+    if (parentUrl) {
+      const h = new URL(parentUrl).hostname.toLowerCase();
+      isYoutubeParent = h.includes("youtube.com") || h.includes("youtu.be");
+    }
+  } catch {
+    // ignore
+  }
 
   rawEntries.forEach((raw, idx) => {
     if (!raw || typeof raw !== "object") return;
@@ -378,7 +397,6 @@ function extractPlaylistEntries(rawEntries: unknown): PlaylistEntryItem[] {
       typeof entry.title === "string" && entry.title.trim()
         ? entry.title.trim()
         : `Item ${idx + 1}`;
-    // Skip deleted/private placeholders when marked explicitly by yt-dlp flat-playlist
     if (title === "[Deleted video]" || title === "[Private video]") {
       return;
     }
@@ -395,12 +413,22 @@ function extractPlaylistEntries(rawEntries: unknown): PlaylistEntryItem[] {
       (typeof entry.channel === "string" && entry.channel) ||
       null;
 
+    let itemUrl: string | null = null;
+    if (typeof entry.webpage_url === "string" && /^https?:\/\//i.test(entry.webpage_url)) {
+      itemUrl = entry.webpage_url;
+    } else if (typeof entry.url === "string" && /^https?:\/\//i.test(entry.url)) {
+      itemUrl = entry.url;
+    } else if (isYoutubeParent && typeof entry.id === "string" && /^[a-zA-Z0-9_-]{11}$/.test(entry.id)) {
+      itemUrl = `https://www.youtube.com/watch?v=${entry.id}`;
+    }
+
     items.push({
       index: idx + 1,
       id,
       title,
       duration,
       uploader,
+      url: itemUrl,
     });
   });
 
@@ -416,7 +444,40 @@ function getFfprobePath(): string {
   return "ffprobe";
 }
 
-async function probeDirectStream(streamUrl: string): Promise<{
+function buildRefererHeadersForFfmpeg(refererUrl?: string): string[] {
+  if (!refererUrl) return [];
+  try {
+    const cleanRef = refererUrl.replace(/[\r\n]/g, "");
+    const origin = new URL(cleanRef).origin;
+    return [
+      "-headers",
+      `Referer: ${cleanRef}\r\nOrigin: ${origin}\r\n`,
+    ];
+  } catch {
+    return [];
+  }
+}
+
+function buildRefererArgsForYtDlp(refererUrl?: string): string[] {
+  if (!refererUrl) return [];
+  try {
+    const cleanRef = refererUrl.replace(/[\r\n]/g, "");
+    const origin = new URL(cleanRef).origin;
+    return [
+      "--referer",
+      cleanRef,
+      "--add-header",
+      `Origin:${origin}`,
+    ];
+  } catch {
+    return [];
+  }
+}
+
+async function probeDirectStream(
+  streamUrl: string,
+  refererUrl?: string,
+): Promise<{
   duration: number | null;
   width: number | null;
   height: number | null;
@@ -430,6 +491,7 @@ async function probeDirectStream(streamUrl: string): Promise<{
         "error",
         "-protocol_whitelist",
         "http,https,tcp,tls,crypto",
+        ...buildRefererHeadersForFfmpeg(refererUrl),
         "-show_entries",
         "format=duration:stream=codec_type,width,height",
         "-of",
@@ -478,7 +540,7 @@ function parseYtDlpInfoJson(
     (e): e is Record<string, unknown> => Boolean(e && typeof e === "object"),
   );
 
-  const playlistItems = extractPlaylistEntries(rawEntries);
+  const playlistItems = extractPlaylistEntries(rawEntries, fallbackUrl);
   const isPlaylist = parsed._type === "playlist" && playlistItems.length > 1;
 
   const primary =
@@ -582,34 +644,38 @@ function parseYtDlpInfoJson(
     qualityOptions,
     maxFilesizeMb: cfg.maxFilesizeMb,
     hasVideo,
+    serverless: Boolean(process.env.VERCEL),
   };
 }
 
 async function runYtDlpInfoWithArgs(
   targetUrl: string,
   playlistArgs: string[],
+  extraArgs: string[] = [],
 ): Promise<SpawnOutput> {
-  const cfg = getConfig();
+  const bins = await resolveRuntimeBinaries();
   const baseArgs = [
     "--dump-single-json",
     "--ignore-errors",
     ...playlistArgs,
+    ...extraArgs,
     "--no-warnings",
     "--no-exec",
     "--skip-download",
-    ...buildOptionalArgs(),
+    ...buildOptionalArgs(bins.ffmpegPath),
   ];
 
-  let result = await runBinary(cfg.ytdlpPath, [...baseArgs, "--", targetUrl], {
+  let result = await runBinary(bins.ytdlpPath, [...baseArgs, "--", targetUrl], {
     inactivityTimeoutMs: 60_000,
+    extraPathDir: bins.extraPathDir,
   });
 
   if (result.code !== 0 && !result.stdout.trim() && isRetryableError(result.stderr)) {
     logMessage("info", "Retrying yt-dlp info extraction with alternate options");
     result = await runBinary(
-      cfg.ytdlpPath,
+      bins.ytdlpPath,
       [...baseArgs, "--force-ipv4", "--no-cache-dir", "--", targetUrl],
-      { inactivityTimeoutMs: 60_000 },
+      { inactivityTimeoutMs: 60_000, extraPathDir: bins.extraPathDir },
     );
   }
 
@@ -626,7 +692,7 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
   // Case 1: Standalone playlist URL (e.g. /playlist?list=..., /sets/..., /album/...)
   if (shape.isStandalonePlaylist) {
     const flatArgs = shape.isInfiniteRadioMix
-      ? ["--flat-playlist", "--playlist-items", "1:50"]
+      ? ["--flat-playlist", "--playlist-items", "1:200"]
       : ["--flat-playlist"];
     const plResult = await runYtDlpInfoWithArgs(url, flatArgs);
     if (plResult.stdout.trim()) {
@@ -638,7 +704,7 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
   // Case 2: Video URL that ALSO carries a playlist parameter (e.g. watch?v=...&list=PL... or RD...)
   if (shape.embeddedPlaylistUrl) {
     const flatArgs = shape.isInfiniteRadioMix
-      ? ["--yes-playlist", "--flat-playlist", "--playlist-items", "1:50"]
+      ? ["--yes-playlist", "--flat-playlist", "--playlist-items", "1:200"]
       : ["--yes-playlist", "--flat-playlist"];
 
     const [videoRes, plRes] = await Promise.all([
@@ -653,7 +719,7 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
       if (plRes?.stdout.trim()) {
         try {
           const parsedPl = JSON.parse(plRes.stdout) as Record<string, unknown>;
-          const entries = extractPlaylistEntries(parsedPl.entries);
+          const entries = extractPlaylistEntries(parsedPl.entries, shape.embeddedPlaylistUrl);
           if (entries.length > 1) {
             return {
               ...videoInfo,
@@ -708,13 +774,30 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
     return parseYtDlpInfoJson(parsed, url, false);
   }
 
-  // Fallback: inspect webpage for embedded players, <video>/<audio> tags, OpenGraph streams, or direct media
+  // Fallback: inspect webpage for embedded players, <video>/<audio> tags, HLS/DASH streams, or direct media
   if (shouldAttemptWebpageFallback(initialRes.stderr)) {
     logMessage("info", "Attempting fallback webpage media discovery");
     const discovered = await discoverMediaFromWebpage(url).catch(() => null);
 
     if (discovered) {
-      const subResult = await runYtDlpInfoWithArgs(discovered.mediaUrl, ["--playlist-items", "1"]);
+      const multiEntries: PlaylistEntryItem[] | undefined =
+        discovered.additionalStreams && discovered.additionalStreams.length > 1
+          ? discovered.additionalStreams.map((s, idx) => ({
+              index: idx + 1,
+              id: String(idx + 1),
+              title: s.title,
+              duration: null,
+              uploader: null,
+              url: s.mediaUrl,
+            }))
+          : undefined;
+
+      const refArgs = buildRefererArgsForYtDlp(discovered.refererUrl);
+      const subResult = await runYtDlpInfoWithArgs(
+        discovered.mediaUrl,
+        ["--playlist-items", "1"],
+        refArgs,
+      );
       if (subResult.stdout.trim()) {
         try {
           const parsed = JSON.parse(subResult.stdout) as Record<string, unknown>;
@@ -726,13 +809,22 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
                 ? info.title
                 : discovered.title,
             thumbnail: info.thumbnail || discovered.thumbnail,
+            ...(multiEntries
+              ? {
+                  isPlaylist: true,
+                  isStandalonePlaylist: false,
+                  playlistTitle: discovered.title,
+                  playlistCount: multiEntries.length,
+                  entries: multiEntries,
+                }
+              : {}),
           };
         } catch {
           // Continue to direct stream probe below
         }
       }
 
-      const probe = await probeDirectStream(discovered.mediaUrl);
+      const probe = await probeDirectStream(discovered.mediaUrl, discovered.refererUrl);
       if (
         cfg.maxDurationMin > 0 &&
         probe.duration !== null &&
@@ -760,15 +852,20 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
 
       return {
         title: discovered.title,
+        playlistTitle: multiEntries ? discovered.title : undefined,
         thumbnail: discovered.thumbnail,
         duration: probe.duration,
         uploader: null,
         site: discovered.site,
-        isPlaylist: false,
+        isPlaylist: Boolean(multiEntries),
+        isStandalonePlaylist: false,
+        playlistCount: multiEntries?.length,
+        entries: multiEntries,
         heights,
         qualityOptions,
         maxFilesizeMb: cfg.maxFilesizeMb,
         hasVideo,
+        serverless: Boolean(process.env.VERCEL),
       };
     }
   }
@@ -778,6 +875,7 @@ export async function getMediaInfo(url: string): Promise<MediaInfo> {
 
 async function downloadDirectWithFfmpeg(params: {
   streamUrl: string;
+  refererUrl?: string;
   type: "video" | "audio";
   height?: number;
   audioBitrate?: AudioBitrate;
@@ -804,6 +902,7 @@ async function downloadDirectWithFfmpeg(params: {
     "-y",
     "-protocol_whitelist",
     "http,https,tcp,tls,crypto",
+    ...buildRefererHeadersForFfmpeg(params.refererUrl),
   ];
 
   const fsLimitArgs = maxBytes > 0 ? ["-fs", String(maxBytes)] : [];
@@ -873,10 +972,12 @@ async function downloadDirectWithFfmpeg(params: {
     );
   }
 
-  const res = await runBinary(cfg.ffmpegPath, args, {
+  const bins = await resolveRuntimeBinaries();
+  const res = await runBinary(bins.ffmpegPath, args, {
     inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
     signal: params.signal,
     collectStdout: false,
+    extraPathDir: bins.extraPathDir,
   });
 
   if (res.code !== 0) {
@@ -910,9 +1011,10 @@ async function wrapLocalAudioIntoMp4(
   signal?: AbortSignal,
 ): Promise<string> {
   const cfg = getConfig();
+  const bins = await resolveRuntimeBinaries();
   const outMp4 = path.join(tempDir, `${path.parse(audioPath).name}_video.mp4`);
   const res = await runBinary(
-    cfg.ffmpegPath,
+    bins.ffmpegPath,
     [
       "-y",
       "-f",
@@ -940,6 +1042,7 @@ async function wrapLocalAudioIntoMp4(
       inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
       signal,
       collectStdout: false,
+      extraPathDir: bins.extraPathDir,
     },
   );
   if (res.code !== 0) {
@@ -956,6 +1059,7 @@ async function wrapLocalAudioIntoMp4(
  */
 export async function downloadMedia(params: {
   url: string;
+  referer?: string;
   type: "video" | "audio";
   height?: number;
   audioBitrate?: AudioBitrate;
@@ -967,6 +1071,7 @@ export async function downloadMedia(params: {
 }): Promise<DownloadResult> {
   const {
     url,
+    referer,
     type,
     height,
     audioBitrate,
@@ -998,6 +1103,8 @@ export async function downloadMedia(params: {
 
   const formatArgs: string[] = [];
   if (type === "audio") {
+    // Embed ID3 metadata (title, artist, album) + JPEG cover art so mobile & desktop
+    // Music / Songs apps index every downloaded MP3 properly.
     formatArgs.push(
       "-f",
       "bestaudio/best",
@@ -1006,21 +1113,33 @@ export async function downloadMedia(params: {
       "mp3",
       "--audio-quality",
       audioBitrate ? `${audioBitrate}K` : "0",
+      "--embed-metadata",
+      "--embed-thumbnail",
+      "--convert-thumbnails",
+      "jpg",
     );
   } else {
+    // For <=1080p, prefer H.264 (avc1) + AAC (m4a) so mobile Galleries (Android & iOS)
+    // and QuickTime play natively with thumbnails; for >1080p / Best Auto, keep highest
+    // resolution (4K/2K/8K) first and ensure audio is transcoded/muxed to AAC with +faststart.
     const videoFormat =
       height && Number.isFinite(height) && height > 0
         ? `bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/bestvideo+bestaudio/best`
         : "bestvideo+bestaudio/best";
+    const sortOrder =
+      height && height <= 1080
+        ? "vcodec:h264,res,fps,acodec:m4a,ext:mp4:m4a"
+        : "res,fps,vcodec:h264,acodec:m4a,ext:mp4:m4a";
     formatArgs.push(
       "-f",
       videoFormat,
       "-S",
-      "res,fps,ext:mp4:m4a,vcodec:h264,acodec:m4a",
+      sortOrder,
       "--merge-output-format",
       "mp4",
+      "--embed-metadata",
       "--postprocessor-args",
-      "Merger+ffmpeg:-movflags +faststart",
+      "Merger+ffmpeg:-c:a aac -b:a 192k -movflags +faststart",
     );
   }
 
@@ -1119,7 +1238,7 @@ export async function downloadMedia(params: {
       if (playlistItems && playlistItems.length > 0) {
         args.push("--playlist-items", playlistItems.join(","));
       } else if (shape.isInfiniteRadioMix) {
-        args.push("--playlist-items", "1:50");
+        args.push("--playlist-items", "1:200");
       }
       return args;
     }
@@ -1132,13 +1251,19 @@ export async function downloadMedia(params: {
     return ["--playlist-items", "1"];
   };
 
-  const runYtDlpDownload = async (targetUrl: string): Promise<SpawnOutput> => {
+  const bins = await resolveRuntimeBinaries();
+
+  const runYtDlpDownload = async (
+    targetUrl: string,
+    extraDownloadArgs: string[] = [],
+  ): Promise<SpawnOutput> => {
     const plArgs = buildDownloadPlaylistArgs(targetUrl);
     const maxSizeArgs =
       cfg.maxFilesizeMb > 0 ? ["--max-filesize", `${cfg.maxFilesizeMb}M`] : [];
 
     const baseArgs = [
       ...plArgs,
+      ...extraDownloadArgs,
       "--no-warnings",
       "--no-exec",
       "--no-mtime",
@@ -1151,27 +1276,29 @@ export async function downloadMedia(params: {
       "-o",
       outputTemplate,
       ...formatArgs,
-      ...buildOptionalArgs(),
+      ...buildOptionalArgs(bins.ffmpegPath),
     ];
 
     sawDownloadProgress = false;
-    let res = await runBinary(cfg.ytdlpPath, [...baseArgs, "--", targetUrl], {
+    let res = await runBinary(bins.ytdlpPath, [...baseArgs, "--", targetUrl], {
       inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
       signal,
       onLine: handleLine,
       collectStdout: false,
+      extraPathDir: bins.extraPathDir,
     });
 
     if (res.code !== 0 && !sawDownloadProgress && isRetryableError(res.stderr)) {
       logMessage("info", "Retrying yt-dlp download with alternate options");
       res = await runBinary(
-        cfg.ytdlpPath,
+        bins.ytdlpPath,
         [...baseArgs, "--force-ipv4", "--no-cache-dir", "--", targetUrl],
         {
           inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
           signal,
           onLine: handleLine,
           collectStdout: false,
+          extraPathDir: bins.extraPathDir,
         },
       );
     }
@@ -1179,7 +1306,8 @@ export async function downloadMedia(params: {
     return res;
   };
 
-  let result = await runYtDlpDownload(effectiveUrl);
+  const initialRefArgs = referer ? buildRefererArgsForYtDlp(referer) : [];
+  let result = await runYtDlpDownload(effectiveUrl, initialRefArgs);
 
   const checkMaxFilesizeHit = (out: SpawnOutput) => {
     if (cfg.maxFilesizeMb <= 0) return;
@@ -1197,15 +1325,17 @@ export async function downloadMedia(params: {
 
     if (discovered) {
       detectedTitle = discovered.title || detectedTitle;
+      const refArgs = buildRefererArgsForYtDlp(discovered.refererUrl);
 
-      if (discovered.kind === "embed") {
-        result = await runYtDlpDownload(discovered.mediaUrl);
-        checkMaxFilesizeHit(result);
-      }
+      // Always try yt-dlp on the discovered stream/embed URL first (with Referer/Origin headers)
+      // so HLS (.m3u8), DASH (.mpd), Vimeo, Mux, Cloudflare Stream, etc. merge at chosen quality!
+      result = await runYtDlpDownload(discovered.mediaUrl, refArgs);
+      checkMaxFilesizeHit(result);
 
       if (result.code !== 0) {
         return downloadDirectWithFfmpeg({
           streamUrl: discovered.mediaUrl,
+          refererUrl: discovered.refererUrl,
           type,
           height,
           audioBitrate,
@@ -1219,10 +1349,11 @@ export async function downloadMedia(params: {
     }
   }
 
-  // Locate produced output files in tempDir
+  // Locate produced output files in tempDir (exclude partial & thumbnail sidecar files)
   const rawFiles = await fs.readdir(tempDir);
+  const sidecarPattern = /\.(part|ytdl|temp|jpg|jpeg|png|webp|json|description)$/i;
   const candidates = rawFiles
-    .filter((f) => !f.endsWith(".part") && !f.endsWith(".ytdl") && !f.endsWith(".temp"))
+    .filter((f) => !sidecarPattern.test(f))
     .sort();
 
   // Note: with --ignore-errors on playlists, yt-dlp exits 1 if even 1 item in 50 was unavailable,
@@ -1300,7 +1431,7 @@ export async function downloadMedia(params: {
     } else {
       const remuxedPath = path.join(tempDir, "remuxed.mp4");
       const remux = await runBinary(
-        cfg.ffmpegPath,
+        bins.ffmpegPath,
         [
           "-y",
           "-i",
@@ -1323,6 +1454,7 @@ export async function downloadMedia(params: {
           inactivityTimeoutMs: cfg.downloadTimeoutSec * 1000,
           signal,
           collectStdout: false,
+          extraPathDir: bins.extraPathDir,
         },
       );
       if (remux.code === 0) {
@@ -1366,16 +1498,22 @@ export async function checkHealth(): Promise<{
   ytdlp: { available: boolean; version: string | null };
   ffmpeg: { available: boolean; version: string | null };
 }> {
-  const cfg = getConfig();
+  const bins = await resolveRuntimeBinaries();
 
   const [ytdlpCheck, ffmpegCheck] = await Promise.all([
-    runBinary(cfg.ytdlpPath, ["--version"], { inactivityTimeoutMs: 5000 })
+    runBinary(bins.ytdlpPath, ["--version"], {
+      inactivityTimeoutMs: 5000,
+      extraPathDir: bins.extraPathDir,
+    })
       .then((res) => ({
         available: res.code === 0,
         version: res.code === 0 ? res.stdout.trim() : null,
       }))
       .catch(() => ({ available: false, version: null })),
-    runBinary(cfg.ffmpegPath, ["-version"], { inactivityTimeoutMs: 5000 })
+    runBinary(bins.ffmpegPath, ["-version"], {
+      inactivityTimeoutMs: 5000,
+      extraPathDir: bins.extraPathDir,
+    })
       .then((res) => ({
         available: res.code === 0,
         version: res.code === 0 ? res.stdout.split("\n")[0]?.trim() || "available" : null,

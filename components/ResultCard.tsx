@@ -6,9 +6,10 @@ import {
   Clock,
   Download,
   Film,
-  FolderArchive,
+  FolderOpen,
   ListVideo,
   Music,
+  Smartphone,
   Square,
   User,
 } from "lucide-react";
@@ -25,6 +26,7 @@ export interface PlaylistEntryResponse {
   title: string;
   duration: number | null;
   uploader: string | null;
+  url?: string | null;
 }
 
 export interface MediaInfoResponse {
@@ -42,13 +44,14 @@ export interface MediaInfoResponse {
   qualityOptions?: QualityOptionItem[];
   maxFilesizeMb?: number;
   hasVideo?: boolean;
+  serverless?: boolean;
 }
 
 export interface DownloadTriggerOptions {
   type: "video" | "audio";
   playlist: boolean;
-  playlistItems?: number[];
-  titleOverride?: string;
+  selectedEntries?: PlaylistEntryResponse[];
+  playlistTitle?: string;
 }
 
 interface ResultCardProps {
@@ -58,6 +61,7 @@ interface ResultCardProps {
   selectedAudioBitrate: AudioBitrateOption;
   onAudioBitrateChange: (value: AudioBitrateOption) => void;
   onDownload: (options: DownloadTriggerOptions) => void;
+  onCancelQueue?: () => void;
   isDownloading: boolean;
   activeDownloadType: "video" | "audio" | null;
   progress: ClientProgressState | null;
@@ -108,6 +112,7 @@ export function ResultCard({
   selectedAudioBitrate,
   onAudioBitrateChange,
   onDownload,
+  onCancelQueue,
   isDownloading,
   activeDownloadType,
   progress,
@@ -121,6 +126,13 @@ export function ResultCard({
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => {
     return new Set((info.entries ?? []).map((e) => e.index));
   });
+  const [supportsFolderPicker, setSupportsFolderPicker] = useState(false);
+
+  useEffect(() => {
+    setSupportsFolderPicker(
+      typeof window !== "undefined" && "showDirectoryPicker" in window,
+    );
+  }, []);
 
   useEffect(() => {
     setSelectedMode(info.hasVideo === false ? "audio" : "video");
@@ -169,13 +181,12 @@ export function ResultCard({
   const triggerDownload = (type: "video" | "audio") => {
     if (isPlaylistActive) {
       if (selectedCount === 0) return;
-      const sorted = Array.from(selectedIndices).sort((a, b) => a - b);
+      const chosenEntries = entries.filter((e) => selectedIndices.has(e.index));
       onDownload({
         type,
         playlist: true,
-        // Omit explicit indices when every item is selected so yt-dlp downloads all seamlessly
-        playlistItems: allSelected ? undefined : sorted,
-        titleOverride: info.playlistTitle || info.title,
+        selectedEntries: chosenEntries,
+        playlistTitle: info.playlistTitle || info.title,
       });
     } else {
       onDownload({
@@ -277,11 +288,11 @@ export function ResultCard({
       {/* Playlist items picker when Playlist mode is active */}
       {isPlaylistActive && (
         <div className="mt-5 rounded-2xl border border-zinc-200/80 bg-zinc-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-              <FolderArchive className="h-4 w-4 text-amber-500" aria-hidden="true" />
+              <ListVideo className="h-4 w-4 text-amber-500" aria-hidden="true" />
               <span>
-                Playlist Items ({selectedCount} of {entries.length} selected)
+                Playlist Queue ({selectedCount} of {entries.length} selected)
               </span>
             </div>
             <div className="flex items-center gap-2 text-xs">
@@ -304,6 +315,24 @@ export function ResultCard({
             </div>
           </div>
 
+          <p className="mb-3 flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+            {supportsFolderPicker ? (
+              <>
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
+                <span>
+                  Desktop mode: Choose a folder once — each file downloads one-by-one into its own playlist subfolder.
+                </span>
+              </>
+            ) : (
+              <>
+                <Smartphone className="h-3.5 w-3.5 shrink-0 text-indigo-400" aria-hidden="true" />
+                <span>
+                  Downloads each file one-by-one directly to your device (videos appear in Gallery, MP3s with cover art appear in Music).
+                </span>
+              </>
+            )}
+          </p>
+
           <ul className="max-h-60 divide-y divide-zinc-200/70 overflow-y-auto pr-1 dark:divide-white/5">
             {entries.map((entry) => {
               const checked = selectedIndices.has(entry.index);
@@ -315,7 +344,9 @@ export function ResultCard({
                     disabled={isDownloading}
                     onClick={() => toggleIndex(entry.index)}
                     className={`flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition hover:bg-zinc-200/50 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-white/5 ${
-                      checked ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-400 dark:text-zinc-500"
+                      checked
+                        ? "text-zinc-900 dark:text-zinc-100"
+                        : "text-zinc-400 dark:text-zinc-500"
                     }`}
                   >
                     {checked ? (
@@ -326,7 +357,7 @@ export function ResultCard({
                     ) : (
                       <Square className="h-4 w-4 shrink-0" aria-hidden="true" />
                     )}
-                    <span className="w-7 shrink-0 font-mono text-xs text-zinc-400">
+                    <span className="w-8 shrink-0 font-mono text-xs text-zinc-400">
                       #{entry.index}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-xs font-medium sm:text-sm">
@@ -404,12 +435,16 @@ export function ResultCard({
             onClick={() => triggerDownload("video")}
             className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 bg-[length:200%_auto] px-5 py-3.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition-all duration-200 hover:bg-right hover:shadow-indigo-500/40 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-zinc-900"
           >
-            <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {isPlaylistActive && supportsFolderPicker ? (
+              <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
             <span>
               {isPlaylistActive
-                ? selectedCount === 1
-                  ? `Download 1 Selected Video (${selectedVideoLabel})`
-                  : `Download Playlist (${selectedCount} Videos · ${selectedVideoLabel} ZIP)`
+                ? supportsFolderPicker
+                  ? `Choose Folder & Download ${selectedCount} Video${selectedCount === 1 ? "" : "s"} (${selectedVideoLabel})`
+                  : `Download ${selectedCount} Video${selectedCount === 1 ? "" : "s"} One-by-One (${selectedVideoLabel})`
                 : `Download Video (${selectedVideoLabel})`}
             </span>
           </button>
@@ -420,12 +455,16 @@ export function ResultCard({
             onClick={() => triggerDownload("audio")}
             className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-600 bg-[length:200%_auto] px-5 py-3.5 text-sm font-semibold text-white shadow-lg shadow-emerald-500/25 transition-all duration-200 hover:bg-right hover:shadow-emerald-500/40 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-zinc-900"
           >
-            <Music className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {isPlaylistActive && supportsFolderPicker ? (
+              <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <Music className="h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
             <span>
               {isPlaylistActive
-                ? selectedCount === 1
-                  ? `Download 1 Selected Track (${selectedAudioBitrate}k MP3)`
-                  : `Download Playlist (${selectedCount} Tracks · ${selectedAudioBitrate}k MP3 ZIP)`
+                ? supportsFolderPicker
+                  ? `Choose Folder & Download ${selectedCount} Song${selectedCount === 1 ? "" : "s"} (${selectedAudioBitrate}k MP3)`
+                  : `Download ${selectedCount} Song${selectedCount === 1 ? "" : "s"} One-by-One (${selectedAudioBitrate}k MP3)`
                 : `Download Audio (${selectedAudioBitrate}k MP3)`}
             </span>
           </button>
@@ -434,7 +473,11 @@ export function ResultCard({
 
       {isDownloading && progress && activeDownloadType && (
         <div className="mt-5">
-          <ProgressBar progress={progress} downloadType={activeDownloadType} />
+          <ProgressBar
+            progress={progress}
+            downloadType={activeDownloadType}
+            onCancelQueue={onCancelQueue}
+          />
         </div>
       )}
     </section>

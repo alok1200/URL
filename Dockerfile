@@ -8,6 +8,7 @@ RUN npm ci || npm install
 
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV DOCKER_BUILD=1
 RUN npm run build
 
 # Stage 2: Production runtime with Node.js, Python 3, ffmpeg, and latest yt-dlp

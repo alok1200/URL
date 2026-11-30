@@ -8,6 +8,17 @@ import { startBackgroundSweep } from "@/lib/cleanup";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+export async function OPTIONS() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
 
 export async function GET(request: Request) {
   startBackgroundSweep();
@@ -24,6 +35,7 @@ export async function GET(request: Request) {
       {
         status: 429,
         headers: {
+          ...CORS_HEADERS,
           "Retry-After": String(limitCheck.retryAfterSec ?? 60),
         },
       },
@@ -37,13 +49,13 @@ export async function GET(request: Request) {
   if (!validation.valid || !validation.normalizedUrl) {
     return NextResponse.json(
       { error: validation.error ?? "Please enter a valid video or audio link." },
-      { status: 400 },
+      { status: 400, headers: CORS_HEADERS },
     );
   }
 
   try {
     const info = await getMediaInfo(validation.normalizedUrl);
-    return NextResponse.json(info, { status: 200 });
+    return NextResponse.json(info, { status: 200, headers: CORS_HEADERS });
   } catch (err) {
     const mapped = mapError(err);
     logMessage("error", "Info extraction failed", {
@@ -52,6 +64,6 @@ export async function GET(request: Request) {
     });
     // Return 4xx/5xx with friendly message, never raw stack traces or paths
     const status = mapped.status >= 400 && mapped.status < 600 ? mapped.status : 400;
-    return NextResponse.json({ error: mapped.message }, { status });
+    return NextResponse.json({ error: mapped.message }, { status, headers: CORS_HEADERS });
   }
 }

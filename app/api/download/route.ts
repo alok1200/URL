@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
-import { validateUrl } from "@/lib/url-validation";
+import { validateUrl, validateUrlSyntax } from "@/lib/url-validation";
 import { getClientIp, getRateLimiter } from "@/lib/rate-limiter";
 import { downloadMedia, type AudioBitrate } from "@/lib/ytdlp";
 import { createJobTempDir, cleanupPath } from "@/lib/cleanup";
@@ -13,9 +13,21 @@ import { logMessage } from "@/lib/config";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
+  "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
+};
+
+export async function OPTIONS() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
 
 export async function HEAD() {
-  return new Response(null, { status: 200 });
+  return new Response(null, { status: 200, headers: CORS_HEADERS });
 }
 
 function parsePlaylistItems(raw: unknown): number[] | undefined {
@@ -37,6 +49,7 @@ function parsePlaylistItems(raw: unknown): number[] | undefined {
 
 function parseDownloadParams(input: {
   url: string;
+  referer?: string | null;
   type: string;
   height?: string | number | null;
   audioBitrate?: string | null;
@@ -48,6 +61,7 @@ function parseDownloadParams(input: {
   | {
       ok: true;
       url: string;
+      referer?: string;
       type: "video" | "audio";
       height?: number;
       audioBitrate?: AudioBitrate;
@@ -101,9 +115,18 @@ function parseDownloadParams(input: {
     input.id?.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) ||
     crypto.randomUUID();
 
+  let referer: string | undefined;
+  if (input.referer) {
+    const refCheck = validateUrlSyntax(input.referer);
+    if (refCheck.valid && refCheck.normalizedUrl) {
+      referer = refCheck.normalizedUrl;
+    }
+  }
+
   return {
     ok: true,
     url: input.url,
+    referer,
     type: typeParam,
     height,
     audioBitrate,
@@ -135,6 +158,7 @@ function streamFileResponse(params: {
   return new Response(webStream, {
     status: 200,
     headers: {
+      ...CORS_HEADERS,
       "Content-Type": params.contentType,
       "Content-Length": String(params.size),
       "Content-Disposition": buildContentDisposition(params.filename),
@@ -154,6 +178,7 @@ export async function POST(request: Request) {
 
   const parsed = parseDownloadParams({
     url: typeof body.url === "string" ? body.url : "",
+    referer: typeof body.referer === "string" ? body.referer : null,
     type: typeof body.type === "string" ? body.type : "video",
     height:
       typeof body.height === "string" || typeof body.height === "number"
@@ -198,6 +223,7 @@ export async function POST(request: Request) {
 
     const result = await downloadMedia({
       url: validation.normalizedUrl,
+      referer: parsed.referer,
       type: parsed.type,
       height: parsed.height,
       audioBitrate: parsed.audioBitrate,
@@ -229,7 +255,7 @@ export async function POST(request: Request) {
         filename,
         size: result.size,
       },
-      { status: 200 },
+      { status: 200, headers: CORS_HEADERS },
     );
   } catch (err) {
     const mapped = mapError(err);
@@ -243,7 +269,10 @@ export async function POST(request: Request) {
     });
     lease.release();
     await cleanupPath(tempDir);
-    return NextResponse.json({ error: mapped.message }, { status: mapped.status });
+    return NextResponse.json(
+      { error: mapped.message },
+      { status: mapped.status, headers: CORS_HEADERS },
+    );
   }
 }
 
@@ -328,6 +357,7 @@ export async function GET(request: Request) {
 
     const result = await downloadMedia({
       url: validation.normalizedUrl,
+      referer: parsed.referer,
       type: parsed.type,
       height: parsed.height,
       audioBitrate: parsed.audioBitrate,

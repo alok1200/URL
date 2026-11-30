@@ -16,10 +16,39 @@ import {
   ResultCardSkeleton,
   type DownloadTriggerOptions,
   type MediaInfoResponse,
+  type PlaylistEntryResponse,
 } from "@/components/ResultCard";
 import { type ClientProgressState } from "@/components/ProgressBar";
 import { type AudioBitrateOption } from "@/components/QualitySelect";
 import { Toast, type ToastMessage } from "@/components/Toast";
+
+// Minimal File System Access API types for Chromium desktop folder downloads
+interface FileSystemWritableStreamLike {
+  write(data: BufferSource | Blob | string): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface FileSystemFileHandleLike {
+  createWritable(): Promise<FileSystemWritableStreamLike>;
+}
+
+interface FileSystemDirectoryHandleLike {
+  name: string;
+  getDirectoryHandle(
+    name: string,
+    options?: { create?: boolean },
+  ): Promise<FileSystemDirectoryHandleLike>;
+  getFileHandle(
+    name: string,
+    options?: { create?: boolean },
+  ): Promise<FileSystemFileHandleLike>;
+}
+
+type DirectoryPickerWindow = Window & {
+  showDirectoryPicker?: (options?: {
+    mode?: "read" | "readwrite";
+  }) => Promise<FileSystemDirectoryHandleLike>;
+};
 
 interface HistoryEntry {
   url: string;
@@ -32,6 +61,63 @@ interface HistoryEntry {
 const HISTORY_KEY = "linkdrop_download_history_v1";
 const THEME_KEY = "linkdrop_theme_v1";
 const MAX_HISTORY = 8;
+const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").replace(/\/$/, "");
+
+function sanitizeFolderOrFilePart(raw: string, fallback: string): string {
+  const cleaned = raw
+    .normalize("NFC")
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s.]+|[\s.]+$/g, "")
+    .slice(0, 90)
+    .replace(/[\s.]+$/g, "");
+  return cleaned || fallback;
+}
+
+function makeJobId(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function triggerBrowserAnchorDownload(downloadUrl: string, filename?: string): void {
+  const anchor = document.createElement("a");
+  anchor.href = downloadUrl;
+  if (filename) {
+    anchor.download = filename;
+  }
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
+async function streamUrlToFileHandle(
+  downloadUrl: string,
+  fileHandle: FileSystemFileHandleLike,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await fetch(downloadUrl, { signal });
+  if (!res.ok || !res.body) {
+    throw new Error("Failed to read prepared media stream");
+  }
+
+  const writable = await fileHandle.createWritable();
+  const reader = res.body.getReader();
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        await writable.write(value);
+      }
+    }
+    await writable.close();
+  } catch (err) {
+    await writable.close().catch(() => {});
+    throw err;
+  }
+}
 
 export default function HomePage() {
   const [url, setUrl] = useState("");
@@ -51,6 +137,7 @@ export default function HomePage() {
   const [isDark, setIsDark] = useState(true);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const queueAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     try {
@@ -78,6 +165,7 @@ export default function HomePage() {
   useEffect(() => {
     return () => {
       eventSourceRef.current?.close();
+      queueAbortRef.current?.abort();
     };
   }, []);
 
@@ -136,7 +224,7 @@ export default function HomePage() {
 
       try {
         const res = await fetch(
-          `/api/info?url=${encodeURIComponent(linkToCheck)}`,
+          `${API_BASE}/api/info?url=${encodeURIComponent(linkToCheck)}`,
         );
         const data = (await res.json()) as MediaInfoResponse & { error?: string };
 
@@ -162,26 +250,98 @@ export default function HomePage() {
     [url, showToast],
   );
 
-  const handleDownload = async (options: DownloadTriggerOptions) => {
-    if (!info || !checkedUrl || isDownloading) return;
-    const { type, playlist, playlistItems, titleOverride } = options;
+  const cancelActiveQueue = useCallback(() => {
+    queueAbortRef.current?.abort();
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+  }, []);
 
-    const jobId =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID()
-        : `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  /**
+   * Downloads a single media item on the server while streaming SSE progress,
+   * returning `{ downloadUrl, filename }`.
+   */
+  const prepareSingleItem = async (params: {
+    targetUrl: string;
+    type: "video" | "audio";
+    title: string;
+    playlist?: boolean;
+    playlistItems?: number[];
+    queueMeta?: {
+      currentItem: number;
+      totalItems: number;
+      currentTitle: string;
+      targetFolderName?: string;
+    };
+    signal: AbortSignal;
+  }): Promise<{ downloadUrl: string; filename: string; revokeAfter?: boolean }> => {
+    const jobId = makeJobId();
+    const defaultFilename = `${sanitizeFolderOrFilePart(params.title, "download")}.${
+      params.type === "audio" ? "mp3" : "mp4"
+    }`;
 
-    setIsDownloading(true);
-    setActiveDownloadType(type);
     setProgress({
       stage: "fetching",
       percent: 0,
       speed: null,
       eta: null,
+      currentItem: params.queueMeta?.currentItem,
+      totalItems: params.queueMeta?.totalItems,
+      currentTitle: params.queueMeta?.currentTitle,
+      targetFolderName: params.queueMeta?.targetFolderName,
     });
 
+    // On stateless serverless hosts (e.g. Vercel without an external API_BASE),
+    // run preparation + streaming inside a single GET invocation so /tmp is shared.
+    if (info?.serverless && !API_BASE) {
+      const qs = new URLSearchParams({
+        url: params.targetUrl,
+        type: params.type,
+        title: params.title,
+      });
+      if (params.playlist) {
+        qs.set("playlist", "1");
+      }
+      if (params.playlistItems && params.playlistItems.length > 0) {
+        qs.set("playlistItems", params.playlistItems.join(","));
+      }
+      if (params.type === "video" && selectedQuality !== "best") {
+        qs.set("height", selectedQuality);
+      }
+      if (params.type === "audio") {
+        qs.set("audioBitrate", selectedAudioBitrate);
+      }
+
+      setProgress((prev) =>
+        prev ? { ...prev, stage: "downloading", percent: 0 } : null,
+      );
+
+      const res = await fetch(`${API_BASE}/api/download?${qs.toString()}`, {
+        signal: params.signal,
+      });
+      if (!res.ok) {
+        let message = "Download failed.";
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) message = errJson.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(message);
+      }
+
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      return {
+        downloadUrl: objectUrl,
+        filename: defaultFilename,
+        revokeAfter: true,
+      };
+    }
+
     eventSourceRef.current?.close();
-    const es = new EventSource(`/api/progress?id=${encodeURIComponent(jobId)}`);
+    const es = new EventSource(
+      `${API_BASE}/api/progress?id=${encodeURIComponent(jobId)}`,
+    );
     eventSourceRef.current = es;
 
     es.onmessage = (event) => {
@@ -192,8 +352,10 @@ export default function HomePage() {
           percent: payload.percent ?? 0,
           speed: payload.speed ?? null,
           eta: payload.eta ?? null,
-          currentItem: payload.currentItem,
-          totalItems: payload.totalItems,
+          currentItem: params.queueMeta?.currentItem ?? payload.currentItem,
+          totalItems: params.queueMeta?.totalItems ?? payload.totalItems,
+          currentTitle: params.queueMeta?.currentTitle,
+          targetFolderName: params.queueMeta?.targetFolderName,
         });
       } catch {
         // Ignore malformed SSE chunks
@@ -201,36 +363,230 @@ export default function HomePage() {
     };
 
     try {
-      const targetTitle = titleOverride || info.title;
-      const response = await fetch("/api/download", {
+      const response = await fetch(`${API_BASE}/api/download`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: params.signal,
         body: JSON.stringify({
-          url: checkedUrl,
-          type,
+          url: params.targetUrl,
+          referer: params.targetUrl !== checkedUrl ? checkedUrl : undefined,
+          type: params.type,
           id: jobId,
-          title: targetTitle,
-          playlist,
-          playlistItems,
+          title: params.title,
+          playlist: params.playlist ?? false,
+          playlistItems: params.playlistItems,
           height:
-            type === "video" && selectedQuality !== "best"
+            params.type === "video" && selectedQuality !== "best"
               ? selectedQuality
               : undefined,
-          audioBitrate: type === "audio" ? selectedAudioBitrate : undefined,
+          audioBitrate: params.type === "audio" ? selectedAudioBitrate : undefined,
         }),
       });
 
       const data = (await response.json()) as {
         downloadUrl?: string;
         filename?: string;
-        size?: number;
         error?: string;
       };
 
       if (!response.ok || !data.downloadUrl) {
-        showToast("error", data.error || "Download failed. Please try again.");
-        return;
+        throw new Error(data.error || "Download failed.");
       }
+
+      const fullDownloadUrl = data.downloadUrl.startsWith("http")
+        ? data.downloadUrl
+        : `${API_BASE}${data.downloadUrl}`;
+
+      return {
+        downloadUrl: fullDownloadUrl,
+        filename: data.filename || defaultFilename,
+      };
+    } finally {
+      es.close();
+      if (eventSourceRef.current === es) {
+        eventSourceRef.current = null;
+      }
+    }
+  };
+
+  /**
+   * Downloads a playlist (even 200+ items) one-by-one:
+   * - On Desktop (Chromium): asks the user to choose a folder once, creates a
+   *   playlist subfolder, and streams each MP4/MP3 directly into that folder.
+   * - On Mobile / Safari / Firefox: downloads each MP4/MP3 one-by-one as normal
+   *   media files so videos appear in Gallery and MP3s (with embedded cover art)
+   *   appear in Music / Songs apps.
+   */
+  const runSequentialPlaylistDownload = async (
+    type: "video" | "audio",
+    entriesToDownload: PlaylistEntryResponse[],
+    playlistTitle: string,
+  ) => {
+    if (!info || !checkedUrl || entriesToDownload.length === 0) return;
+
+    const pickerWin = window as DirectoryPickerWindow;
+    let targetDirHandle: FileSystemDirectoryHandleLike | null = null;
+    let folderDisplayName: string | undefined;
+
+    // On Desktop Chromium browsers, prompt for folder BEFORE starting async work
+    if (typeof pickerWin.showDirectoryPicker === "function") {
+      try {
+        const rootDir = await pickerWin.showDirectoryPicker({ mode: "readwrite" });
+        const safeSubfolder = sanitizeFolderOrFilePart(playlistTitle, "Playlist Downloads");
+        targetDirHandle = await rootDir.getDirectoryHandle(safeSubfolder, {
+          create: true,
+        });
+        folderDisplayName = `${rootDir.name}/${safeSubfolder}`;
+      } catch (err) {
+        // User cancelled the native folder picker dialog — abort cleanly
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        // Fallback to normal one-by-one browser downloads if folder access isn't permitted
+        targetDirHandle = null;
+      }
+    }
+
+    const abortController = new AbortController();
+    queueAbortRef.current = abortController;
+
+    setIsDownloading(true);
+    setActiveDownloadType(type);
+
+    const total = entriesToDownload.length;
+    const padWidth = Math.max(2, String(total).length);
+    let succeeded = 0;
+    let failed = 0;
+
+    try {
+      for (let i = 0; i < total; i += 1) {
+        if (abortController.signal.aborted) break;
+
+        const entry = entriesToDownload[i];
+        const prefix = String(i + 1).padStart(padWidth, "0");
+        const cleanItemTitle = `${prefix} - ${sanitizeFolderOrFilePart(entry.title, `Track ${i + 1}`)}`;
+
+        try {
+          // Use direct item URL when available for fast extraction; otherwise use playlist index
+          const hasDirectUrl = Boolean(entry.url && /^https?:\/\//i.test(entry.url));
+          const prepared = await prepareSingleItem({
+            targetUrl: hasDirectUrl ? entry.url! : checkedUrl,
+            type,
+            title: cleanItemTitle,
+            playlist: !hasDirectUrl,
+            playlistItems: hasDirectUrl ? undefined : [entry.index],
+            queueMeta: {
+              currentItem: i + 1,
+              totalItems: total,
+              currentTitle: entry.title,
+              targetFolderName: folderDisplayName,
+            },
+            signal: abortController.signal,
+          });
+
+          setProgress((prev) =>
+            prev
+              ? { ...prev, stage: "ready", percent: 100 }
+              : null,
+          );
+
+          if (targetDirHandle) {
+            const fileHandle = await targetDirHandle.getFileHandle(
+              prepared.filename,
+              { create: true },
+            );
+            await streamUrlToFileHandle(
+              prepared.downloadUrl,
+              fileHandle,
+              abortController.signal,
+            );
+          } else {
+            triggerBrowserAnchorDownload(prepared.downloadUrl, prepared.filename);
+            if (i < total - 1) {
+              await new Promise((r) => setTimeout(r, 900));
+            }
+          }
+
+          if (prepared.revokeAfter) {
+            setTimeout(() => URL.revokeObjectURL(prepared.downloadUrl), 15_000);
+          }
+
+          succeeded += 1;
+        } catch (itemErr) {
+          if (abortController.signal.aborted) break;
+          failed += 1;
+          // If it's a single-item queue, surface the exact error; otherwise skip & continue
+          if (total === 1) {
+            showToast(
+              "error",
+              itemErr instanceof Error ? itemErr.message : "Download failed.",
+            );
+            return;
+          }
+        }
+      }
+
+      if (succeeded > 0) {
+        pushHistory({
+          url: checkedUrl,
+          title: playlistTitle,
+          site: info.site,
+          type,
+          timestamp: Date.now(),
+        });
+      }
+
+      if (abortController.signal.aborted) {
+        showToast(
+          "success",
+          `Stopped queue — ${succeeded} of ${total} item${total === 1 ? "" : "s"} saved.`,
+        );
+      } else if (succeeded > 0) {
+        const where = folderDisplayName
+          ? ` into folder "${folderDisplayName}"`
+          : "";
+        const skipNote = failed > 0 ? ` (${failed} unavailable skipped)` : "";
+        showToast(
+          "success",
+          `Downloaded ${succeeded} of ${total} ${type === "audio" ? "song" : "video"}${succeeded === 1 ? "" : "s"}${where}${skipNote}.`,
+        );
+      } else {
+        showToast("error", "Could not download the selected playlist items.");
+      }
+    } finally {
+      queueAbortRef.current = null;
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+      setIsDownloading(false);
+      setActiveDownloadType(null);
+      setProgress(null);
+    }
+  };
+
+  const handleDownload = async (options: DownloadTriggerOptions) => {
+    if (!info || !checkedUrl || isDownloading) return;
+
+    if (options.playlist && options.selectedEntries && options.selectedEntries.length > 0) {
+      await runSequentialPlaylistDownload(
+        options.type,
+        options.selectedEntries,
+        options.playlistTitle || info.playlistTitle || info.title,
+      );
+      return;
+    }
+
+    const abortController = new AbortController();
+    queueAbortRef.current = abortController;
+    setIsDownloading(true);
+    setActiveDownloadType(options.type);
+
+    try {
+      const prepared = await prepareSingleItem({
+        targetUrl: checkedUrl,
+        type: options.type,
+        title: info.title,
+        signal: abortController.signal,
+      });
 
       setProgress({
         stage: "ready",
@@ -239,32 +595,30 @@ export default function HomePage() {
         eta: null,
       });
 
-      // Trigger native browser download (no JS Blob RAM buffering, works for large files)
-      const anchor = document.createElement("a");
-      anchor.href = data.downloadUrl;
-      if (data.filename) {
-        anchor.download = data.filename;
+      triggerBrowserAnchorDownload(prepared.downloadUrl, prepared.filename);
+      if (prepared.revokeAfter) {
+        setTimeout(() => URL.revokeObjectURL(prepared.downloadUrl), 15_000);
       }
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
 
       pushHistory({
         url: checkedUrl,
         title: info.title,
         site: info.site,
-        type,
+        type: options.type,
         timestamp: Date.now(),
       });
 
-      showToast("success", `Downloading: ${data.filename || info.title}`);
-    } catch {
-      showToast(
-        "error",
-        "Connection interrupted while downloading. Please try again.",
-      );
+      showToast("success", `Downloading: ${prepared.filename}`);
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        showToast(
+          "error",
+          err instanceof Error ? err.message : "Download failed. Please try again.",
+        );
+      }
     } finally {
-      es.close();
+      queueAbortRef.current = null;
+      eventSourceRef.current?.close();
       eventSourceRef.current = null;
       setIsDownloading(false);
       setActiveDownloadType(null);
@@ -326,16 +680,21 @@ export default function HomePage() {
         <div className="mb-8 text-center sm:mb-10">
           <div className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-indigo-500/25 bg-indigo-500/10 px-3 py-1 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
             <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            Fast · Private · Auto-cleaned
+            Unlimited Length · Full Playlists · Gallery &amp; Music Ready
           </div>
           <h1 className="bg-gradient-to-b from-zinc-900 to-zinc-600 bg-clip-text text-3xl font-extrabold tracking-tight text-transparent sm:text-5xl dark:from-white dark:to-zinc-400">
             Universal Video &amp; Audio Downloader
           </h1>
           <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-zinc-600 sm:text-base dark:text-zinc-400">
-            Paste any public link to preview resolutions and save universally playable{" "}
-            <span className="font-semibold text-zinc-800 dark:text-zinc-200">MP4 video</span> or
-            studio-grade{" "}
-            <span className="font-semibold text-zinc-800 dark:text-zinc-200">MP3 audio</span>.
+            Paste any link or playlist to save{" "}
+            <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+              Gallery-ready MP4 videos
+            </span>{" "}
+            or{" "}
+            <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+              MP3 songs with cover art
+            </span>
+            —one by one into a folder on desktop or straight to your phone.
           </p>
         </div>
 
@@ -359,6 +718,7 @@ export default function HomePage() {
               selectedAudioBitrate={selectedAudioBitrate}
               onAudioBitrateChange={setSelectedAudioBitrate}
               onDownload={(opts) => void handleDownload(opts)}
+              onCancelQueue={cancelActiveQueue}
               isDownloading={isDownloading}
               activeDownloadType={activeDownloadType}
               progress={progress}
