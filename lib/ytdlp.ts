@@ -87,6 +87,7 @@ function shouldAttemptWebpageFallback(stderr: string): boolean {
     lower.includes("widevine") ||
     lower.includes("playready") ||
     lower.includes("fairplay") ||
+    lower.includes("private video") ||
     lower.includes("file is larger than max-filesize") ||
     lower.includes("exceeds the maximum")
   ) {
@@ -97,7 +98,9 @@ function shouldAttemptWebpageFallback(stderr: string): boolean {
     lower.includes("no video formats found") ||
     lower.includes("no suitable extractor") ||
     lower.includes("there is no video") ||
-    lower.includes("unable to extract")
+    lower.includes("unable to extract") ||
+    lower.includes("rate-limit reached") ||
+    lower.includes("requested content is not available")
   );
 }
 
@@ -112,6 +115,8 @@ function buildOptionalArgs(resolvedFfmpegPath?: string): string[] {
 
   if (cfg.cookiesFile) {
     args.push("--cookies", cfg.cookiesFile);
+  } else if (cfg.cookiesFromBrowser && !process.env.VERCEL) {
+    args.push("--cookies-from-browser", cfg.cookiesFromBrowser);
   }
   if (cfg.proxyUrl) {
     args.push("--proxy", cfg.proxyUrl);

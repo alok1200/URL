@@ -156,7 +156,7 @@ export function mapError(rawError: unknown, operation: "info" | "download" = "do
       code: "LOGIN_REQUIRED",
       status: 403,
       message:
-        "This content requires signing in or age verification. If you have access to it, you can configure your own COOKIES_FILE when running locally.",
+        "This content requires signing in or age verification (or the site is blocking anonymous cloud requests). Run locally with COOKIES_FROM_BROWSER=chrome (or drop cookies.txt in the project folder), or set COOKIES_BASE64 on Vercel.",
     };
   }
 
