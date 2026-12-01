@@ -38,6 +38,12 @@ export interface PreparedDownload {
   cleanup: () => Promise<void>;
 }
 
+interface RuntimeBinaries {
+  ytdlpPath: string;
+  ffmpegPath: string | null;
+  extraPathDir?: string;
+}
+
 const DIRECT_MEDIA_EXTS: Record<string, string> = {
   mp4: "video/mp4",
   webm: "video/webm",
@@ -58,8 +64,11 @@ const DIRECT_MEDIA_EXTS: Record<string, string> = {
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-function spawnEnv(): NodeJS.ProcessEnv {
-  const extra = ["/opt/homebrew/bin", "/usr/local/bin"];
+function spawnEnv(extraDir?: string): NodeJS.ProcessEnv {
+  if (process.platform === "win32") return process.env;
+  const extra = [extraDir, "/opt/homebrew/bin", "/usr/local/bin"].filter(
+    (d): d is string => Boolean(d),
+  );
   const parts = (process.env.PATH || "").split(":").filter(Boolean);
   for (const dir of extra) {
     if (!parts.includes(dir)) parts.unshift(dir);
@@ -67,7 +76,7 @@ function spawnEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: parts.join(":") };
 }
 
-function resolveFfmpegPath(): string | null {
+function resolveLocalFfmpegPath(): string | null {
   const candidates = [
     process.env.FFMPEG_PATH?.trim(),
     "/opt/homebrew/bin/ffmpeg",
@@ -86,6 +95,104 @@ function resolveFfmpegPath(): string | null {
     }
   }
   return null;
+}
+
+function canExecute(binary: string, flag: string, extraDir?: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(binary, [flag], {
+      shell: false,
+      stdio: "ignore",
+      env: spawnEnv(extraDir),
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve(false);
+    }, 4000);
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+  });
+}
+
+async function downloadExecutable(url: string, destPath: string): Promise<void> {
+  try {
+    const stat = await fs.stat(destPath);
+    if (stat.size > 1_000_000) {
+      await fs.chmod(destPath, 0o755);
+      return;
+    }
+  } catch {
+    // Binary not cached yet
+  }
+
+  const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(25_000) });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel();
+      throw new Error(`Failed to bootstrap yt-dlp binary (HTTP ${res.status}).`);
+    }
+    const source = Readable.fromWeb(res.body as unknown as import("node:stream/web").ReadableStream);
+    await pipeline(source, createWriteStream(tmpPath, { mode: 0o755 }));
+    await fs.rename(tmpPath, destPath);
+  } finally {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
+let cachedRuntimeBins: RuntimeBinaries | null = null;
+let bootstrapPromise: Promise<RuntimeBinaries> | null = null;
+
+/**
+ * Resolves yt-dlp and ffmpeg binaries.
+ * - Locally & in Docker: uses installed system binaries immediately.
+ * - On Linux serverless (e.g. Vercel): uses bundled `ffmpeg-static` and automatically
+ *   downloads standalone `yt-dlp_linux` into `/tmp/linkdrop-bin` once per warm instance.
+ */
+async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
+  if (cachedRuntimeBins) return cachedRuntimeBins;
+  if (bootstrapPromise) return bootstrapPromise;
+
+  bootstrapPromise = (async () => {
+    const configuredYtdlp = process.env.YTDLP_PATH?.trim() || "yt-dlp";
+    const ffmpegPath = resolveLocalFfmpegPath();
+    const hasYtdlp = await canExecute(configuredYtdlp, "--version");
+
+    if (hasYtdlp) {
+      cachedRuntimeBins = { ytdlpPath: configuredYtdlp, ffmpegPath };
+      return cachedRuntimeBins;
+    }
+
+    if (process.platform === "linux") {
+      const binDir = path.join(os.tmpdir(), "linkdrop-bin");
+      await fs.mkdir(binDir, { recursive: true });
+      const ytdlpDest = path.join(binDir, "yt-dlp");
+      const asset = process.arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
+      await downloadExecutable(
+        `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${asset}`,
+        ytdlpDest,
+      );
+      cachedRuntimeBins = {
+        ytdlpPath: ytdlpDest,
+        ffmpegPath,
+        extraPathDir: binDir,
+      };
+      return cachedRuntimeBins;
+    }
+
+    return { ytdlpPath: configuredYtdlp, ffmpegPath };
+  })();
+
+  try {
+    return await bootstrapPromise;
+  } finally {
+    bootstrapPromise = null;
+  }
 }
 
 let cachedEnvCookiesPath: string | null = null;
@@ -128,7 +235,7 @@ function resolveCookiesArgs(): string[] {
   }
 
   const fromBrowser = process.env.COOKIES_FROM_BROWSER?.trim();
-  if (fromBrowser) {
+  if (fromBrowser && !process.env.VERCEL) {
     return ["--cookies-from-browser", fromBrowser];
   }
 
@@ -140,32 +247,30 @@ function buildPlaylistArgs(url: string): string[] {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
     const isYoutube = host === "youtu.be" || host.endsWith(".youtube.com") || host === "youtube.com";
-    // When a YouTube watch URL has both v= and list= (e.g. Radio Mix &list=RD...&start_radio=1),
-    // extract only the single video instead of scanning the playlist.
-    if (isYoutube && parsed.searchParams.has("v") && parsed.searchParams.has("list")) {
-      return ["--no-playlist"];
-    }
     if (isYoutube && !parsed.pathname.startsWith("/playlist")) {
       return ["--no-playlist"];
     }
   } catch {
     // Fall through
   }
-  // For Instagram carousels, X/Twitter multi-video posts, and HTML5 embeds, `--no-playlist`
-  // aborts extraction; `--playlist-items 1` cleanly selects the primary item.
   return ["--playlist-items", "1"];
 }
 
-function buildCommonYtdlpArgs(url: string): string[] {
+function buildCommonYtdlpArgs(url: string, bins: RuntimeBinaries, forceIpv4 = false): string[] {
   const args: string[] = [
     "--no-warnings",
+    "--socket-timeout",
+    "12",
     "--js-runtimes",
     `node:${process.execPath}`,
     ...buildPlaylistArgs(url),
     ...resolveCookiesArgs(),
   ];
 
-  // Add deno runtime if available on system
+  if (forceIpv4) {
+    args.push("--force-ipv4");
+  }
+
   for (const denoCandidate of ["/opt/homebrew/bin/deno", "/usr/local/bin/deno", "/usr/bin/deno"]) {
     if (existsSync(denoCandidate)) {
       args.push("--js-runtimes", `deno:${denoCandidate}`);
@@ -173,9 +278,8 @@ function buildCommonYtdlpArgs(url: string): string[] {
     }
   }
 
-  const ffmpegBin = resolveFfmpegPath();
-  if (ffmpegBin) {
-    args.push("--ffmpeg-location", ffmpegBin);
+  if (bins.ffmpegPath) {
+    args.push("--ffmpeg-location", bins.ffmpegPath);
   }
 
   const proxyUrl = process.env.PROXY_URL?.trim();
@@ -186,13 +290,71 @@ function buildCommonYtdlpArgs(url: string): string[] {
   return args;
 }
 
+function shouldAttemptWebpageFallback(url: string, stderr: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+    const dedicatedPlatforms = [
+      "youtube.com",
+      "m.youtube.com",
+      "music.youtube.com",
+      "youtu.be",
+      "tiktok.com",
+      "vimeo.com",
+      "dailymotion.com",
+      "soundcloud.com",
+      "twitch.tv",
+    ];
+    if (dedicatedPlatforms.some((p) => host === p || host.endsWith(`.${p}`))) {
+      return false;
+    }
+  } catch {
+    // Ignore URL parse error
+  }
+
+  const lower = stderr.toLowerCase();
+  if (
+    lower.includes("drm") ||
+    lower.includes("widevine") ||
+    lower.includes("playready") ||
+    lower.includes("fairplay") ||
+    lower.includes("private video") ||
+    lower.includes("sign in to confirm") ||
+    lower.includes("confirm you're not a bot") ||
+    lower.includes("confirm you’re not a bot")
+  ) {
+    return false;
+  }
+
+  return (
+    !stderr.trim() ||
+    lower.includes("unsupported url") ||
+    lower.includes("no suitable extractor") ||
+    lower.includes("no video formats found") ||
+    lower.includes("unable to extract")
+  );
+}
+
+function isNonRetryableError(stderr: string): boolean {
+  const lower = stderr.toLowerCase();
+  return (
+    lower.includes("drm") ||
+    lower.includes("widevine") ||
+    lower.includes("private video") ||
+    lower.includes("video unavailable") ||
+    lower.includes("has been removed") ||
+    lower.includes("sign in to confirm your age") ||
+    lower.includes("unsupported url") ||
+    lower.includes("larger than max-filesize")
+  );
+}
+
 export function mapYtdlpError(stderr: string): string {
   const lower = stderr.toLowerCase();
   if (lower.includes("drm") || lower.includes("widevine") || lower.includes("playready") || lower.includes("fairplay")) {
     return "DRM-protected content cannot be downloaded.";
   }
   if (lower.includes("confirm you’re not a bot") || lower.includes("confirm you're not a bot")) {
-    return "The source website blocked this request (bot check). Try updating yt-dlp or configuring COOKIES_FILE locally.";
+    return "YouTube blocked this cloud server's IP (datacenter bot check). Open LinkDrop on your local computer/VPS or configure COOKIES_BASE64 / PROXY_URL.";
   }
   if (
     lower.includes("private video") ||
@@ -215,20 +377,20 @@ export function mapYtdlpError(stderr: string): string {
   if (lower.includes("does not pass filter") && lower.includes("duration")) {
     return `Media exceeds maximum allowed duration (${Math.round(MAX_DURATION_SEC / 60)} minutes).`;
   }
-  return "Could not download media from this link. Make sure the link is public and supported.";
+  return "Could not extract media from this link. Make sure the link is public and supported.";
 }
 
 export function runBinary(
   binary: string,
   args: string[],
-  options: { timeoutMs: number; signal?: AbortSignal },
+  options: { timeoutMs: number; signal?: AbortSignal; extraPathDir?: string },
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     options.signal?.throwIfAborted();
     const child = spawn(binary, args, {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
-      env: spawnEnv(),
+      env: spawnEnv(options.extraPathDir),
     });
 
     let stdout = "";
@@ -262,7 +424,7 @@ export function runBinary(
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
       if (timedOut) {
-        reject(new Error("Operation timed out."));
+        reject(new Error("Timed out while contacting the media source."));
         return;
       }
       if (options.signal?.aborted) {
@@ -342,7 +504,6 @@ async function fallbackWebpageInfo(url: string): Promise<MediaInfo> {
   const urlExt = getExtensionFromUrl(finalUrl);
   const host = new URL(finalUrl).hostname.replace(/^www\./, "");
 
-  // Direct file by content-type or extension
   if (
     urlExt ||
     ct.startsWith("image/") ||
@@ -391,10 +552,10 @@ async function fallbackWebpageInfo(url: string): Promise<MediaInfo> {
     };
   }
 
-  // Normal HTML webpage -> look for og:video, og:image, <video>, <img>
-  const html = (await res.text()).slice(0, 512_000);
+  const html = (await res.text()).slice(0, 1_500_000);
   const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-  const title = extractMeta(html, "og:title") || (titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1].trim()) : host);
+  const title =
+    extractMeta(html, "og:title") || (titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1].trim()) : host);
 
   const ogVideo = extractMeta(html, "og:video:secure_url") || extractMeta(html, "og:video");
   const ogImage = extractMeta(html, "og:image:secure_url") || extractMeta(html, "og:image");
@@ -436,40 +597,69 @@ interface YtdlpInfoJson {
   thumbnail?: string;
   duration?: number;
   extractor_key?: string;
-  formats?: Array<{ height?: number; vcodec?: string }>;
+  formats?: Array<{ width?: number; height?: number; vcodec?: string }>;
   entries?: YtdlpInfoJson[];
 }
 
 export async function fetchMediaInfo(url: string): Promise<MediaInfo> {
-  // Fast-path for obvious direct image/file links
   if (getExtensionFromUrl(url)) {
     return fallbackWebpageInfo(url);
   }
 
-  const res = await runBinary(
-    process.env.YTDLP_PATH || "yt-dlp",
-    ["--dump-single-json", ...buildCommonYtdlpArgs(url), "--", url],
-    { timeoutMs: 40_000 },
-  ).catch(() => null);
+  const bins = await resolveRuntimeBinaries();
+
+  let lastErr: Error | null = null;
+  let res: { stdout: string; stderr: string; code: number | null } | null = null;
+
+  // Attempt 1: default dual-stack; Attempt 2: force IPv4 if dual-stack timed out or failed transiently
+  for (const forceIpv4 of [false, true]) {
+    try {
+      res = await runBinary(
+        bins.ytdlpPath,
+        ["--dump-single-json", ...buildCommonYtdlpArgs(url, bins, forceIpv4), "--", url],
+        { timeoutMs: 25_000, extraPathDir: bins.extraPathDir },
+      );
+      if (res.code === 0 && res.stdout.trim()) {
+        break;
+      }
+      if (isNonRetryableError(res.stderr)) {
+        break;
+      }
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      res = null;
+      // Retry with --force-ipv4 on timeout; break immediately if binary is missing (ENOENT)
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+    }
+  }
 
   if (res && res.code === 0 && res.stdout.trim()) {
     const parsed = JSON.parse(res.stdout) as YtdlpInfoJson;
-    const entry = Array.isArray(parsed.entries) && parsed.entries.length > 0 ? parsed.entries[0] : parsed;
+    const entry =
+      Array.isArray(parsed.entries) && parsed.entries.length > 0 ? parsed.entries[0] : parsed;
 
-    const heightSet = new Set<number>();
+    const qualitySet = new Set<number>();
     let hasVideo = false;
     if (Array.isArray(entry.formats)) {
       for (const f of entry.formats) {
         if (f.vcodec && f.vcodec !== "none") {
           hasVideo = true;
-          if (typeof f.height === "number" && f.height >= 144) {
-            heightSet.add(f.height);
+          // Use short-edge dimension (min(width, height)) so vertical 9:16 Shorts/Reels/TikToks
+          // (e.g. 1080x1920) report standard 1080p / 720p / 480p qualities accurately.
+          const dim =
+            typeof f.width === "number" && typeof f.height === "number" && f.width > 0 && f.height > 0
+              ? Math.min(f.width, f.height)
+              : f.height;
+          if (typeof dim === "number" && dim >= 144) {
+            qualitySet.add(dim);
           }
         }
       }
     }
 
-    const videoQualities = Array.from(heightSet).sort((a, b) => b - a);
+    const videoQualities = Array.from(qualitySet).sort((a, b) => b - a);
     return {
       title: entry.title || parsed.title || "Untitled Media",
       thumbnail: entry.thumbnail || parsed.thumbnail || null,
@@ -487,23 +677,21 @@ export async function fetchMediaInfo(url: string): Promise<MediaInfo> {
     };
   }
 
-  // Surface known platform errors directly instead of masking them with HTML scrape errors
   const stderr = res?.stderr || "";
-  const lower = stderr.toLowerCase();
-  if (
-    lower.includes("drm") ||
-    lower.includes("widevine") ||
-    lower.includes("private video") ||
-    lower.includes("sign in to confirm your age") ||
-    lower.includes("confirm you're not a bot") ||
-    lower.includes("confirm you’re not a bot") ||
-    lower.includes("video unavailable")
-  ) {
-    throw new Error(mapYtdlpError(stderr));
+  if (shouldAttemptWebpageFallback(url, stderr) && !lastErr) {
+    return fallbackWebpageInfo(url);
   }
 
-  // Fallback for normal webpages / OpenGraph media / images
-  return fallbackWebpageInfo(url);
+  if (lastErr && !stderr) {
+    if ((lastErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new Error(
+        "Media extractor binary (yt-dlp) is not installed on this server. Deploy via Docker/VPS or run locally.",
+      );
+    }
+    throw lastErr;
+  }
+
+  throw new Error(mapYtdlpError(stderr));
 }
 
 async function downloadDirectToTemp(
@@ -573,68 +761,94 @@ export async function prepareMediaDownload(params: {
   };
 
   try {
-    // Direct file / image download
     if (params.mode === "direct" || getExtensionFromUrl(params.url)) {
-      return await downloadDirectToTemp(params.url, tempDir, params.titleHint, cleanup, params.signal);
+      return await downloadDirectToTemp(
+        params.url,
+        tempDir,
+        params.titleHint,
+        cleanup,
+        params.signal,
+      );
     }
 
+    const bins = await resolveRuntimeBinaries();
     const outTemplate = path.join(tempDir, "output.%(ext)s");
-    const ytdlpArgs: string[] = [
-      ...buildCommonYtdlpArgs(params.url),
-      ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
-      ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
-      "-o",
-      outTemplate,
-    ];
 
-    if (params.mode === "audio") {
-      // Dedicated Audio Mode — max studio quality MP3 (320K default) via FFmpeg
-      const bitrate = params.audioBitrate || "320";
-      ytdlpArgs.push(
-        "-f",
-        "bestaudio/best",
-        "-S",
-        "abr,asr",
-        "-x",
-        "--audio-format",
-        "mp3",
-        "--audio-quality",
-        `${bitrate}K`,
-        "--convert-thumbnails",
-        "jpg",
-        "--embed-thumbnail",
-        "--add-metadata",
-      );
-    } else {
-      // Dedicated Video Mode — max quality video + best audio merged into MP4 with 320k AAC audio
-      const selector = params.height
-        ? `bestvideo[height<=${params.height}]+bestaudio/best[height<=${params.height}]/best`
-        : "bestvideo+bestaudio/best";
-      const sortOrder =
-        params.height && params.height <= 1080
-          ? "vcodec:h264,res,fps,br,acodec:m4a,ext:mp4:m4a"
+    const buildModeArgs = (forceIpv4: boolean): string[] => {
+      const args: string[] = [
+        ...buildCommonYtdlpArgs(params.url, bins, forceIpv4),
+        ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
+        ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
+        "-o",
+        outTemplate,
+      ];
+
+      if (params.mode === "audio") {
+        const bitrate = params.audioBitrate || "320";
+        args.push(
+          "-f",
+          "bestaudio/best",
+          "-S",
+          "abr,asr",
+          "-x",
+          "--audio-format",
+          "mp3",
+          "--audio-quality",
+          `${bitrate}K`,
+          "--convert-thumbnails",
+          "jpg",
+          "--embed-thumbnail",
+          "--add-metadata",
+        );
+      } else {
+        // yt-dlp's native `res:<N>` sort key uses min(width, height), cleanly capping both
+        // landscape (1920x1080) and vertical 9:16 Shorts/Reels (1080x1920) at Np.
+        const h = params.height;
+        const sortOrder = h
+          ? h <= 1080
+            ? `res:${h},vcodec:h264,fps,br,acodec:m4a,ext:mp4:m4a`
+            : `res:${h},fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a`
           : "res,fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a";
-      ytdlpArgs.push(
-        "-f",
-        selector,
-        "-S",
-        sortOrder,
-        "--merge-output-format",
-        "mp4",
-        "--postprocessor-args",
-        "Merger+ffmpeg:-c:a aac -b:a 320k -movflags +faststart",
-      );
+        args.push(
+          "-f",
+          "bestvideo+bestaudio/best",
+          "-S",
+          sortOrder,
+          "--merge-output-format",
+          "mp4",
+          "--postprocessor-args",
+          "Merger+ffmpeg:-c:a aac -b:a 320k -movflags +faststart",
+        );
+      }
+
+      args.push("--", params.url);
+      return args;
+    };
+
+    let run: { stdout: string; stderr: string; code: number | null } | null = null;
+    let lastErr: Error | null = null;
+
+    for (const forceIpv4 of [false, true]) {
+      try {
+        run = await runBinary(bins.ytdlpPath, buildModeArgs(forceIpv4), {
+          timeoutMs: DOWNLOAD_TIMEOUT_MS,
+          signal: params.signal,
+          extraPathDir: bins.extraPathDir,
+        });
+        if (run.code === 0 || isNonRetryableError(run.stderr)) {
+          break;
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (params.signal?.aborted || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          throw lastErr;
+        }
+      }
     }
 
-    ytdlpArgs.push("--", params.url);
-
-    const run = await runBinary(process.env.YTDLP_PATH || "yt-dlp", ytdlpArgs, {
-      timeoutMs: DOWNLOAD_TIMEOUT_MS,
-      signal: params.signal,
-    });
-
-    if (run.code !== 0) {
-      throw new Error(mapYtdlpError(run.stderr));
+    if (!run || run.code !== 0) {
+      if (lastErr && !run?.stderr) throw lastErr;
+      throw new Error(mapYtdlpError(run?.stderr || ""));
     }
 
     const files = await fs.readdir(tempDir);
@@ -651,7 +865,8 @@ export async function prepareMediaDownload(params: {
 
     const filePath = path.join(tempDir, targetFile);
     const stat = await fs.stat(filePath);
-    const ext = path.extname(targetFile).slice(1).toLowerCase() || (params.mode === "audio" ? "mp3" : "mp4");
+    const ext =
+      path.extname(targetFile).slice(1).toLowerCase() || (params.mode === "audio" ? "mp3" : "mp4");
 
     return {
       filePath,
@@ -667,13 +882,12 @@ export async function prepareMediaDownload(params: {
 }
 
 export async function checkBinaries(): Promise<{ ytdlp: boolean; ffmpeg: boolean }> {
-  const ffmpegCmd = resolveFfmpegPath() || "ffmpeg";
+  const bins = await resolveRuntimeBinaries();
   const [yt, ff] = await Promise.all([
-    runBinary(process.env.YTDLP_PATH || "yt-dlp", ["--version"], { timeoutMs: 5000 }).catch(() => null),
-    runBinary(ffmpegCmd, ["-version"], { timeoutMs: 5000 }).catch(() => null),
+    canExecute(bins.ytdlpPath, "--version", bins.extraPathDir),
+    bins.ffmpegPath
+      ? canExecute(bins.ffmpegPath, "-version", bins.extraPathDir)
+      : canExecute("ffmpeg", "-version", bins.extraPathDir),
   ]);
-  return {
-    ytdlp: Boolean(yt && yt.code === 0),
-    ffmpeg: Boolean(ff && ff.code === 0),
-  };
+  return { ytdlp: yt, ffmpeg: ff };
 }

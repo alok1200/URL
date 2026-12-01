@@ -12,6 +12,13 @@ export default function nextConfig(phase: string): NextConfig {
     ...(process.env.DOCKER_BUILD === "1" ? { output: "standalone" } : {}),
     ...(!process.env.VERCEL ? { outputFileTracingRoot: path.join(__dirname) } : {}),
     serverExternalPackages: ["ffmpeg-static"],
+    ...(process.env.VERCEL
+      ? {
+          outputFileTracingIncludes: {
+            "/api/{download,health,info}": ["./node_modules/ffmpeg-static/ffmpeg"],
+          },
+        }
+      : {}),
     images: {
       unoptimized: true,
     },
