@@ -6,12 +6,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: buildCorsHeaders() });
+export function OPTIONS(request: Request) {
+  return new NextResponse(null, { status: 204, headers: buildCorsHeaders(request) });
 }
 
 export async function GET(request: Request) {
-  const cors = buildCorsHeaders();
+  const cors = buildCorsHeaders(request);
   const ip = getClientIp(request);
   if (!checkRateLimit(ip)) {
     return NextResponse.json(

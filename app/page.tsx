@@ -331,9 +331,36 @@ export default function HomePage() {
       if (playlistOverride === true) query.set("playlist", "1");
       if (playlistOverride === false) query.set("playlist", "0");
 
-      const res = await fetch(buildApiUrl(`/api/info?${query.toString()}`));
-      const rawText = await res.text();
-      const data = parseJsonSafe(rawText);
+      let res = await fetch(buildApiUrl(`/api/info?${query.toString()}`));
+      let rawText = await res.text();
+      let data = parseJsonSafe(rawText);
+
+      // If Vercel serverless hit a cloud datacenter IP block, automatically try the local
+      // engine on localhost:3005 right inside this user-initiated Fetch gesture.
+      if (
+        !res.ok &&
+        !apiBase &&
+        typeof window !== "undefined" &&
+        window.location.hostname !== "localhost" &&
+        typeof data?.error === "string" &&
+        data.error.toLowerCase().includes("datacenter")
+      ) {
+        try {
+          const localRes = await fetch(`http://localhost:3005/api/info?${query.toString()}`);
+          if (localRes.ok) {
+            setApiBase("http://localhost:3005");
+            setEngineInput("http://localhost:3005");
+            setEngineReady(true);
+            setIsServerlessBackend(false);
+            setEngineLabel("Local Engine Active");
+            res = localRes;
+            rawText = await localRes.text();
+            data = parseJsonSafe(rawText);
+          }
+        } catch {
+          // Local engine not running on this device; keep cloud error message
+        }
+      }
 
       if (!res.ok) {
         const apiError = typeof data?.error === "string" ? data.error : "";

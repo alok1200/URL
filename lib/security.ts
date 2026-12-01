@@ -283,13 +283,16 @@ export function validatePlaylistItems(raw?: string | null): {
   return { valid: true, items: nums.join(","), count: nums.length };
 }
 
-export function buildCorsHeaders(): Record<string, string> {
-  const origin = process.env.CORS_ORIGIN?.trim() || "*";
+export function buildCorsHeaders(request?: Request): Record<string, string> {
+  const configured = process.env.CORS_ORIGIN?.trim() || "*";
+  const reqOrigin = request?.headers.get("origin")?.trim();
+  const allowOrigin = configured === "*" && reqOrigin ? reqOrigin : configured;
   return {
-    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Allow-Private-Network": "true",
     "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type",
+    Vary: "Origin",
   };
 }

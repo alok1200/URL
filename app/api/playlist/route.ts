@@ -18,12 +18,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: buildCorsHeaders() });
+export function OPTIONS(request: Request) {
+  return new NextResponse(null, { status: 204, headers: buildCorsHeaders(request) });
 }
 
 export async function POST(request: Request) {
-  const cors = buildCorsHeaders();
+  const cors = buildCorsHeaders(request);
   const ip = getClientIp(request);
   if (!checkRateLimit(ip)) {
     return NextResponse.json(
@@ -104,7 +104,7 @@ export async function POST(request: Request) {
 }
 
 export async function GET(request: Request) {
-  const cors = buildCorsHeaders();
+  const cors = buildCorsHeaders(request);
   const jobId = new URL(request.url).searchParams.get("jobId") || "";
   if (!jobId) {
     return NextResponse.json({ error: "Missing jobId." }, { status: 400, headers: cors });
@@ -122,7 +122,7 @@ export async function GET(request: Request) {
 }
 
 export async function DELETE(request: Request) {
-  const cors = buildCorsHeaders();
+  const cors = buildCorsHeaders(request);
   const jobId = new URL(request.url).searchParams.get("jobId") || "";
   if (!jobId) {
     return NextResponse.json({ error: "Missing jobId." }, { status: 400, headers: cors });
