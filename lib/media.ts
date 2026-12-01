@@ -33,6 +33,7 @@ export interface MediaInfo {
   directUrl?: string;
   directExtension?: string;
   hasVideo: boolean;
+  hasAudio: boolean;
   videoQualities: number[];
   audioBitrates: AudioBitrate[];
   isPlaylist?: boolean;
@@ -54,8 +55,6 @@ export interface RuntimeBinaries {
   ffmpegPath: string | null;
   extraPathDir?: string;
 }
-
-const STANDARD_PLAYLIST_QUALITIES = [2160, 1440, 1080, 720, 480, 360];
 
 const DIRECT_MEDIA_EXTS: Record<string, string> = {
   mp4: "video/mp4",
@@ -420,10 +419,6 @@ export function mapYtdlpError(stderr: string): string {
   return "Could not extract media from this link. Make sure the link is public and supported.";
 }
 
-/**
- * Runs a binary with an INACTIVITY timeout that resets whenever stdout/stderr emits output,
- * allowing arbitrarily long playlist downloads to run for hours without timing out.
- */
 export function runBinary(
   binary: string,
   args: string[],
@@ -617,6 +612,8 @@ async function fallbackWebpageInfo(url: string): Promise<MediaInfo> {
     } catch {
       baseName = rawBase.replace(/\.[a-z0-9]{2,5}$/i, "") || host;
     }
+    const isVid = ct.startsWith("video/") || ["mp4", "webm", "mov"].includes(ext);
+    const isAud = ct.startsWith("audio/") || ["mp3", "m4a", "wav", "ogg"].includes(ext);
     return {
       title: baseName,
       thumbnail:
@@ -628,9 +625,10 @@ async function fallbackWebpageInfo(url: string): Promise<MediaInfo> {
       kind: "direct",
       directUrl: finalUrl,
       directExtension: ext,
-      hasVideo: ct.startsWith("video/") || ["mp4", "webm", "mov"].includes(ext),
+      hasVideo: isVid,
+      hasAudio: isAud,
       videoQualities: [],
-      audioBitrates: [...ALLOWED_AUDIO_BITRATES],
+      audioBitrates: [],
     };
   }
 
@@ -669,20 +667,36 @@ async function fallbackWebpageInfo(url: string): Promise<MediaInfo> {
     directUrl: safeMedia.url,
     directExtension: ext,
     hasVideo: isVid,
+    hasAudio: isVid,
     videoQualities: [],
-    audioBitrates: [...ALLOWED_AUDIO_BITRATES],
+    audioBitrates: [],
   };
+}
+
+interface YtdlpFormatItem {
+  width?: number;
+  height?: number;
+  vcodec?: string;
+  acodec?: string;
+  abr?: number;
+  ext?: string;
+  protocol?: string;
 }
 
 interface YtdlpFlatEntry {
   id?: string;
+  url?: string;
+  webpage_url?: string;
   title?: string;
   duration?: number;
+  availability?: string;
   thumbnail?: string;
   thumbnails?: Array<{ url?: string }>;
   width?: number;
   height?: number;
-  formats?: Array<{ width?: number; height?: number; vcodec?: string }>;
+  vcodec?: string;
+  acodec?: string;
+  formats?: YtdlpFormatItem[];
 }
 
 interface YtdlpInfoJson {
@@ -693,7 +707,9 @@ interface YtdlpInfoJson {
   thumbnails?: Array<{ url?: string }>;
   duration?: number;
   extractor_key?: string;
-  formats?: Array<{ width?: number; height?: number; vcodec?: string }>;
+  vcodec?: string;
+  acodec?: string;
+  formats?: YtdlpFormatItem[];
   entries?: Array<YtdlpFlatEntry | null>;
 }
 
@@ -712,6 +728,142 @@ function pickBestThumbnail(obj?: {
   }
   if (obj.id && /^[A-Za-z0-9_-]{11}$/.test(obj.id)) {
     return `https://i.ytimg.com/vi/${obj.id}/hqdefault.jpg`;
+  }
+  return null;
+}
+
+export function isAvailablePlaylistEntry(entry: YtdlpFlatEntry | null | undefined): entry is YtdlpFlatEntry {
+  if (!entry || (!entry.title && !entry.id)) return false;
+  const titleNorm = (entry.title || "").trim().toLowerCase();
+  if (
+    titleNorm === "[deleted video]" ||
+    titleNorm === "[private video]" ||
+    titleNorm === "deleted video" ||
+    titleNorm === "private video"
+  ) {
+    return false;
+  }
+  if (
+    entry.availability &&
+    ["private", "premium_only", "subscriber_only", "needs_auth"].includes(
+      entry.availability.toLowerCase(),
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractAvailableStreams(entry: {
+  vcodec?: string;
+  acodec?: string;
+  formats?: YtdlpFormatItem[];
+}): {
+  hasVideo: boolean;
+  hasAudio: boolean;
+  videoQualities: number[];
+  audioBitrates: AudioBitrate[];
+} {
+  const qualitySet = new Set<number>();
+  let hasVideo = false;
+  let hasAudio = false;
+  let maxAbr = 0;
+
+  if (Array.isArray(entry.formats) && entry.formats.length > 0) {
+    for (const f of entry.formats) {
+      if (f.protocol === "mhtml" || f.ext === "mhtml") continue; // Skip storyboard sprite sheets
+
+      const vPresent = Boolean(f.vcodec && f.vcodec !== "none");
+      const aPresent = Boolean(f.acodec && f.acodec !== "none");
+
+      if (vPresent) {
+        hasVideo = true;
+        const dim =
+          typeof f.width === "number" && typeof f.height === "number" && f.width > 0 && f.height > 0
+            ? Math.min(f.width, f.height)
+            : f.height;
+        if (typeof dim === "number" && dim >= 144) {
+          qualitySet.add(dim);
+        }
+      }
+
+      if (aPresent) {
+        hasAudio = true;
+        if (typeof f.abr === "number" && f.abr > maxAbr) {
+          maxAbr = f.abr;
+        }
+      }
+
+      // Combined progressive streams where yt-dlp leaves vcodec/acodec unspecified
+      if (f.vcodec === undefined && f.acodec === undefined && f.ext) {
+        if (["mp4", "webm", "mov"].includes(f.ext)) {
+          hasVideo = true;
+          hasAudio = true;
+        } else if (["mp3", "m4a", "wav", "ogg", "opus", "flac"].includes(f.ext)) {
+          hasAudio = true;
+        }
+      }
+    }
+  } else {
+    hasVideo = Boolean(entry.vcodec && entry.vcodec !== "none");
+    hasAudio = Boolean(entry.acodec && entry.acodec !== "none") || !hasVideo;
+  }
+
+  const videoQualities = Array.from(qualitySet).sort((a, b) => b - a);
+
+  let audioBitrates: AudioBitrate[] = [];
+  if (hasAudio) {
+    if (maxAbr > 0 && maxAbr < 96) {
+      audioBitrates = ["128"];
+    } else if (maxAbr > 0 && maxAbr < 120) {
+      audioBitrates = ["192", "128"];
+    } else {
+      audioBitrates = [...ALLOWED_AUDIO_BITRATES];
+    }
+  }
+
+  return { hasVideo, hasAudio, videoQualities, audioBitrates };
+}
+
+async function probeFirstPlaylistTrackStreams(
+  playlistUrl: string,
+  firstEntry: YtdlpFlatEntry,
+  bins: RuntimeBinaries,
+): Promise<{
+  hasVideo: boolean;
+  hasAudio: boolean;
+  videoQualities: number[];
+  audioBitrates: AudioBitrate[];
+} | null> {
+  let probeTarget = firstEntry.webpage_url || firstEntry.url || "";
+  if (!probeTarget && firstEntry.id && /^[A-Za-z0-9_-]{11}$/.test(firstEntry.id)) {
+    probeTarget = `https://www.youtube.com/watch?v=${firstEntry.id}`;
+  } else if (probeTarget && !/^https?:\/\//i.test(probeTarget)) {
+    try {
+      probeTarget = new URL(probeTarget, playlistUrl).toString();
+    } catch {
+      probeTarget = "";
+    }
+  }
+
+  const check = probeTarget ? await validateSafeUrl(probeTarget) : { valid: false };
+  const target = check.valid && check.url ? check.url : playlistUrl;
+  const scopeArgs = check.valid && check.url ? ["--no-playlist"] : ["--playlist-items", "1"];
+
+  try {
+    const res = await runBinary(
+      bins.ytdlpPath,
+      ["--dump-single-json", ...buildBaseYtdlpArgs(bins, false), ...scopeArgs, "--", target],
+      { timeoutMs: 18_000, extraPathDir: bins.extraPathDir },
+    );
+    if (res.code === 0 && res.stdout.trim()) {
+      const data = JSON.parse(res.stdout) as YtdlpInfoJson;
+      const sample =
+        Array.isArray(data.entries) && data.entries[0] ? data.entries[0] : data;
+      return extractAvailableStreams(sample);
+    }
+  } catch {
+    // Fall back gracefully if sample probe times out
   }
   return null;
 }
@@ -761,29 +913,44 @@ export async function fetchMediaInfo(
 
   if (res && res.stdout.trim() && (res.code === 0 || wantPlaylist)) {
     const parsed = JSON.parse(res.stdout) as YtdlpInfoJson;
-    const validEntries = Array.isArray(parsed.entries)
-      ? parsed.entries.filter((e): e is YtdlpFlatEntry => Boolean(e && (e.title || e.id)))
-      : [];
+    const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
 
-    // Full Playlist Metadata Response (Unlimited Track Count)
-    if (wantPlaylist && (parsed._type === "playlist" || validEntries.length > 1 || playlistClass.isStandalonePlaylist)) {
-      if (validEntries.length === 0) {
-        throw new Error("This playlist is empty, private, or unavailable.");
+    // Full Playlist Metadata Response — ONLY available (non-deleted, non-private) tracks & real qualities
+    if (
+      wantPlaylist &&
+      (parsed._type === "playlist" || rawEntries.length > 1 || playlistClass.isStandalonePlaylist)
+    ) {
+      const entries: PlaylistEntryInfo[] = [];
+      let firstPlayable: YtdlpFlatEntry | null = null;
+
+      rawEntries.forEach((item, rawIdx) => {
+        if (!isAvailablePlaylistEntry(item)) return;
+        if (!firstPlayable) firstPlayable = item;
+        entries.push({
+          index: rawIdx + 1, // Preserve original 1-based yt-dlp playlist position for --playlist-items
+          id: item.id || String(rawIdx + 1),
+          title: item.title || `Track ${rawIdx + 1}`,
+          duration: typeof item.duration === "number" ? item.duration : null,
+        });
+      });
+
+      if (entries.length === 0 || !firstPlayable) {
+        throw new Error("No available public tracks were found in this playlist.");
       }
 
-      const entries: PlaylistEntryInfo[] = validEntries.map((e, idx) => ({
-        index: idx + 1,
-        id: e.id || String(idx + 1),
-        title: e.title || `Track ${idx + 1}`,
-        duration: typeof e.duration === "number" ? e.duration : null,
-      }));
+      // Probe first playable track to return ONLY the exact streams & resolutions actually available
+      const probed = await probeFirstPlaylistTrackStreams(url, firstPlayable, bins);
+      const hasVideo = probed ? probed.hasVideo : true;
+      const hasAudio = probed ? probed.hasAudio : true;
+      const videoQualities = probed ? probed.videoQualities : [];
+      const audioBitrates = probed ? probed.audioBitrates : [...ALLOWED_AUDIO_BITRATES];
 
       const totalDuration = entries.reduce(
         (acc, item) => (item.duration && item.duration > 0 ? acc + item.duration : acc),
         0,
       );
 
-      const thumb = pickBestThumbnail(parsed) || pickBestThumbnail(validEntries[0]);
+      const thumb = pickBestThumbnail(parsed) || pickBestThumbnail(firstPlayable);
 
       return {
         title: parsed.title || "Playlist",
@@ -791,9 +958,10 @@ export async function fetchMediaInfo(
         duration: totalDuration > 0 ? totalDuration : null,
         site: parsed.extractor_key || new URL(url).hostname.replace(/^www\./, ""),
         kind: "media",
-        hasVideo: true,
-        videoQualities: STANDARD_PLAYLIST_QUALITIES,
-        audioBitrates: [...ALLOWED_AUDIO_BITRATES],
+        hasVideo,
+        hasAudio,
+        videoQualities,
+        audioBitrates,
         isPlaylist: true,
         canSwitchPlaylist: !playlistClass.isStandalonePlaylist && playlistClass.hasPlaylistContext,
         playlistCount: entries.length,
@@ -801,26 +969,15 @@ export async function fetchMediaInfo(
       };
     }
 
-    // Single Media Item Response
-    const entry = validEntries.length > 0 ? validEntries[0] : parsed;
-    const qualitySet = new Set<number>();
-    let hasVideo = false;
-    if (Array.isArray(entry.formats)) {
-      for (const f of entry.formats) {
-        if (f.vcodec && f.vcodec !== "none") {
-          hasVideo = true;
-          const dim =
-            typeof f.width === "number" && typeof f.height === "number" && f.width > 0 && f.height > 0
-              ? Math.min(f.width, f.height)
-              : f.height;
-          if (typeof dim === "number" && dim >= 144) {
-            qualitySet.add(dim);
-          }
-        }
-      }
+    // Single Media Item Response — ONLY streams & qualities actually present in this URL
+    const availableSingle = rawEntries.find(isAvailablePlaylistEntry);
+    const entry = availableSingle || parsed;
+    const streams = extractAvailableStreams(entry);
+
+    if (!streams.hasVideo && !streams.hasAudio) {
+      throw new Error("No downloadable video or audio stream is available in this link.");
     }
 
-    const videoQualities = Array.from(qualitySet).sort((a, b) => b - a);
     return {
       title: entry.title || parsed.title || "Untitled Media",
       thumbnail: pickBestThumbnail(entry) || pickBestThumbnail(parsed),
@@ -832,9 +989,10 @@ export async function fetchMediaInfo(
             : null,
       site: parsed.extractor_key || new URL(url).hostname.replace(/^www\./, ""),
       kind: "media",
-      hasVideo,
-      videoQualities,
-      audioBitrates: [...ALLOWED_AUDIO_BITRATES],
+      hasVideo: streams.hasVideo,
+      hasAudio: streams.hasAudio,
+      videoQualities: streams.videoQualities,
+      audioBitrates: streams.audioBitrates,
       isPlaylist: false,
       canSwitchPlaylist: playlistClass.hasPlaylistContext && !playlistClass.isStandalonePlaylist,
     };
@@ -857,7 +1015,11 @@ export async function fetchMediaInfo(
   throw new Error(mapYtdlpError(stderr));
 }
 
-export function buildFormatSelectionArgs(mode: "video" | "audio", height?: number, audioBitrate?: AudioBitrate): string[] {
+export function buildFormatSelectionArgs(
+  mode: "video" | "audio",
+  height?: number,
+  audioBitrate?: AudioBitrate,
+): string[] {
   if (mode === "audio") {
     const bitrate = audioBitrate || "320";
     return [
@@ -885,7 +1047,7 @@ export function buildFormatSelectionArgs(mode: "video" | "audio", height?: numbe
 
   return [
     "-f",
-    "bestvideo+bestaudio/best",
+    "bestvideo+bestaudio/best/bestvideo",
     "-S",
     sortOrder,
     "--merge-output-format",
@@ -982,7 +1144,11 @@ export async function prepareMediaDownload(params: {
       ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
       "-o",
       outTemplate,
-      ...buildFormatSelectionArgs(params.mode === "audio" ? "audio" : "video", params.height, params.audioBitrate),
+      ...buildFormatSelectionArgs(
+        params.mode === "audio" ? "audio" : "video",
+        params.height,
+        params.audioBitrate,
+      ),
       "--",
       params.url,
     ];

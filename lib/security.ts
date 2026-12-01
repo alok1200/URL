@@ -264,6 +264,25 @@ export async function verifyCaptchaToken(token?: string | null): Promise<boolean
   }
 }
 
+export function validatePlaylistItems(raw?: string | null): {
+  valid: boolean;
+  items?: string;
+  count?: number;
+  error?: string;
+} {
+  if (!raw || !raw.trim()) return { valid: true };
+  const cleaned = raw.replace(/\s+/g, "");
+  if (cleaned.length > 16384 || !/^\d+(?:,\d+)*$/.test(cleaned)) {
+    return { valid: false, error: "Invalid playlist track selection." };
+  }
+  const nums = Array.from(new Set(cleaned.split(",").map(Number).filter((n) => n >= 1)));
+  if (nums.length === 0) {
+    return { valid: false, error: "Select at least one available track." };
+  }
+  nums.sort((a, b) => a - b);
+  return { valid: true, items: nums.join(","), count: nums.length };
+}
+
 export function buildCorsHeaders(): Record<string, string> {
   const origin = process.env.CORS_ORIGIN?.trim() || "*";
   return {

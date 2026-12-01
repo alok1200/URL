@@ -91,6 +91,7 @@ export async function startPlaylistJob(params: {
   audioBitrate?: AudioBitrate;
   titleHint?: string;
   expectedTotal?: number;
+  playlistItems?: string;
 }): Promise<{ jobId: string } | { error: string; status: number }> {
   sweepExpiredJobs();
 
@@ -192,6 +193,7 @@ export async function startPlaylistJob(params: {
         "--ignore-errors",
         "--newline",
         "--progress",
+        ...(params.playlistItems ? ["--playlist-items", params.playlistItems] : []),
         ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
         ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
         "-o",

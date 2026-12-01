@@ -17,7 +17,6 @@ import {
   FolderArchive,
   Globe,
   Image as ImageIcon,
-  Layers,
   Link2,
   ListVideo,
   Loader2,
@@ -27,7 +26,6 @@ import {
   Sparkles,
   Tv,
   X,
-  Zap,
 } from "lucide-react";
 
 interface PlaylistEntry {
@@ -46,6 +44,7 @@ interface MediaInfoResponse {
   directUrl?: string;
   directExtension?: string;
   hasVideo: boolean;
+  hasAudio: boolean;
   videoQualities: number[];
   audioBitrates: Array<"320" | "256" | "192" | "128">;
   isPlaylist?: boolean;
@@ -106,24 +105,12 @@ function resolutionMeta(h: number): { label: string; tag: string } {
   return { label: `${h}p`, tag: "Light" };
 }
 
-const AUDIO_TIER_META: Record<
-  "320" | "256" | "192" | "128",
-  { title: string; subtitle: string; badge?: string }
-> = {
-  "320": { title: "320 kbps", subtitle: "Studio Master MP3", badge: "MAX" },
-  "256": { title: "256 kbps", subtitle: "High Fidelity MP3" },
-  "192": { title: "192 kbps", subtitle: "Balanced Stereo" },
-  "128": { title: "128 kbps", subtitle: "Compact Size" },
+const AUDIO_TIER_META: Record<"320" | "256" | "192" | "128", { title: string; subtitle: string }> = {
+  "320": { title: "320 kbps", subtitle: "MP3 Audio" },
+  "256": { title: "256 kbps", subtitle: "MP3 Audio" },
+  "192": { title: "192 kbps", subtitle: "MP3 Audio" },
+  "128": { title: "128 kbps", subtitle: "MP3 Audio" },
 };
-
-const SUPPORTED_SOURCES = [
-  "YouTube 4K / 8K",
-  "Full Playlists (Unlimited)",
-  "Instagram Reels",
-  "TikTok",
-  "X / Twitter",
-  "Google Images",
-];
 
 const ENV_API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
 const STORAGE_API_KEY = "linkdrop_custom_api_base";
@@ -145,6 +132,8 @@ export default function HomePage() {
   const [info, setInfo] = useState<MediaInfoResponse | null>(null);
   const [selectedVideoQuality, setSelectedVideoQuality] = useState("best");
   const [selectedAudioBitrate, setSelectedAudioBitrate] = useState<"320" | "256" | "192" | "128">("320");
+  const [selectedTrackIndices, setSelectedTrackIndices] = useState<number[]>([]);
+
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [pasted, setPasted] = useState(false);
@@ -206,18 +195,15 @@ export default function HomePage() {
           setEngineReady(true);
           setIsServerlessBackend(Boolean(health.serverless));
           setEngineLabel(
-            preferred.includes("localhost") ? "Local Engine" : "Remote Docker Engine",
+            preferred.includes("localhost") ? "Local Engine" : "Remote Engine",
           );
           return;
         }
       }
 
-      // Check same-origin backend
       const originHealth = await probeBackend("");
       if (!active) return;
 
-      // If hosted on Vercel (serverless) and user's own local Mac/PC engine is running on 3005,
-      // automatically bridge to localhost:3005 for unrestricted YouTube & playlist support.
       if (originHealth?.serverless && typeof window !== "undefined" && window.location.hostname !== "localhost") {
         const localHealth = await probeBackend("http://localhost:3005");
         if (!active) return;
@@ -328,13 +314,17 @@ export default function HomePage() {
     }
   }
 
+  function toggleTrackIndex(idx: number) {
+    setSelectedTrackIndices((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b),
+    );
+  }
+
   async function runFetchInfo(targetLink: string, playlistOverride?: boolean) {
     setLoading(true);
     setError("");
     clearReadyFile();
     setPlaylistProgress(null);
-    setSelectedVideoQuality("best");
-    setSelectedAudioBitrate("320");
 
     try {
       const query = new URLSearchParams({ url: targetLink });
@@ -368,8 +358,28 @@ export default function HomePage() {
       setInfo(parsedInfo);
       setFetchedUrl(targetLink);
       setShowTracks(true);
-      if (parsedInfo.kind === "media" && !parsedInfo.hasVideo) {
-        setMode("audio");
+
+      // Default strictly to the maximum quality actually available in this link
+      const topVideo = parsedInfo.videoQualities?.[0];
+      setSelectedVideoQuality(topVideo ? String(topVideo) : "best");
+
+      const topAudio = parsedInfo.audioBitrates?.[0] || "320";
+      setSelectedAudioBitrate(topAudio);
+
+      // Select all available tracks in playlist by default
+      if (parsedInfo.isPlaylist && Array.isArray(parsedInfo.entries)) {
+        setSelectedTrackIndices(parsedInfo.entries.map((e) => e.index));
+      } else {
+        setSelectedTrackIndices([]);
+      }
+
+      // Auto-align mode if only Video or only Audio exists in this link
+      if (parsedInfo.kind === "media") {
+        if (!parsedInfo.hasVideo && parsedInfo.hasAudio) {
+          setMode("audio");
+        } else if (parsedInfo.hasVideo && !parsedInfo.hasAudio) {
+          setMode("video");
+        }
       }
     } catch (err) {
       setInfo(null);
@@ -388,6 +398,14 @@ export default function HomePage() {
 
   async function handlePlaylistDownload(targetMode: "video" | "audio", quality: string) {
     if (!info || downloading) return;
+    if (info.entries && info.entries.length > 0 && selectedTrackIndices.length === 0) {
+      setError("Please select at least one available track from the playlist.");
+      return;
+    }
+
+    const chosenCount =
+      selectedTrackIndices.length > 0 ? selectedTrackIndices.length : info.playlistCount || 0;
+
     setDownloading(true);
     setError("");
     clearReadyFile();
@@ -395,15 +413,18 @@ export default function HomePage() {
       jobId: "",
       state: "downloading",
       currentItem: 1,
-      totalItems: info.playlistCount || 0,
+      totalItems: chosenCount,
       itemPercent: 0,
-      currentTitle: "Starting full playlist download…",
+      currentTitle: "Starting playlist download…",
       completedFiles: 0,
       filename: `${info.title}.zip`,
       size: 0,
     });
 
     try {
+      const playlistItemsParam =
+        selectedTrackIndices.length > 0 ? selectedTrackIndices.join(",") : undefined;
+
       const startRes = await fetch(buildApiUrl("/api/playlist"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -412,7 +433,8 @@ export default function HomePage() {
           mode: targetMode,
           quality,
           title: info.title,
-          expectedTotal: info.playlistCount || undefined,
+          expectedTotal: chosenCount || undefined,
+          playlistItems: playlistItemsParam,
         }),
       });
 
@@ -578,7 +600,11 @@ export default function HomePage() {
 
   const isVideo = mode === "video";
   const maxHeight = info?.videoQualities?.[0];
+  const maxAudioBitrate = info?.audioBitrates?.[0];
   const durationText = info ? formatDuration(info.duration) : null;
+  const totalAvailableTracks = info?.entries?.length || info?.playlistCount || 0;
+  const selectedCount =
+    info?.isPlaylist && info.entries ? selectedTrackIndices.length : totalAvailableTracks;
 
   const overallPlaylistPct =
     playlistProgress && playlistProgress.totalItems > 0
@@ -654,7 +680,7 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Collapsible Engine Connection Drawer (for Vercel <-> Local Tunnel / Docker VPS) */}
+        {/* Collapsible Engine Connection Drawer */}
         {showEngineModal && (
           <div className="border-t border-white/[0.08] bg-zinc-950/95 px-4 py-4 backdrop-blur-xl sm:px-6">
             <form onSubmit={handleSaveEngineUrl} className="mx-auto max-w-2xl space-y-3">
@@ -671,8 +697,7 @@ export default function HomePage() {
                 </button>
               </div>
               <p className="text-xs leading-relaxed text-zinc-400">
-                Vercel serverless caps downloads at 4.5 MB and uses datacenter IPs blocked by YouTube.
-                To unlock full 4K/8K videos and unlimited playlists on Vercel from anywhere, run{" "}
+                To unlock full HD/4K downloads and playlists on Vercel from any device, run{" "}
                 <code className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">npm run tunnel</code>{" "}
                 locally (or deploy Docker on Railway/Render/VPS) and paste the HTTPS URL below:
               </p>
@@ -700,43 +725,27 @@ export default function HomePage() {
       <main className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 pt-10 pb-16 sm:px-6 sm:pt-14">
         {/* Hero Header */}
         <div className="mx-auto max-w-2xl text-center">
-          <div
-            className={`mb-4 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-semibold tracking-wide transition-colors duration-500 ${
-              isVideo
-                ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-300"
-                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>
-              {isVideo
-                ? "Dedicated Video Studio • Up to 8K MP4 & Full Playlists"
-                : "Dedicated Audio Studio • 320 kbps MP3 & Full Playlists"}
-            </span>
-          </div>
-
           <h1 className="text-3xl font-extrabold tracking-tight text-white sm:text-5xl sm:leading-[1.12]">
             {isVideo ? (
               <>
-                Save Any Video or Playlist in{" "}
+                Video &amp; Playlist{" "}
                 <span className="bg-gradient-to-r from-indigo-300 via-violet-300 to-sky-300 bg-clip-text text-transparent">
-                  Maximum Quality
+                  Downloader
                 </span>
               </>
             ) : (
               <>
-                Extract Pure{" "}
+                Audio &amp; Playlist{" "}
                 <span className="bg-gradient-to-r from-emerald-300 via-teal-200 to-cyan-300 bg-clip-text text-transparent">
-                  Studio MP3 Audio
+                  Extractor
                 </span>
               </>
             )}
           </h1>
 
-          <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
-            {isVideo
-              ? "Paste a single video, Shorts, reel, image, or an entire playlist of any length to download max-bitrate MP4 video."
-              : "Convert single songs or entire playlists of any size directly into 320 kbps MP3 with embedded cover art."}
+          <p className="mx-auto mt-3 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
+            Paste any link or playlist to inspect and download the exact video, audio, or direct
+            media available in that URL.
           </p>
         </div>
 
@@ -744,74 +753,52 @@ export default function HomePage() {
         <div
           role="tablist"
           aria-label="Download mode"
-          className="mx-auto mt-7 grid w-full max-w-lg grid-cols-2 gap-2 rounded-2xl border border-white/10 bg-zinc-900/80 p-1.5 shadow-2xl shadow-black/50 backdrop-blur-md"
+          className="mx-auto mt-7 grid w-full max-w-md grid-cols-2 gap-2 rounded-2xl border border-white/10 bg-zinc-900/80 p-1.5 shadow-2xl shadow-black/50 backdrop-blur-md"
         >
           <button
             type="button"
             role="tab"
             aria-selected={isVideo}
-            disabled={downloading}
+            disabled={downloading || Boolean(info && info.kind === "media" && !info.hasVideo)}
             onClick={() => {
               setMode("video");
-              setSelectedVideoQuality("best");
+              if (info?.videoQualities?.[0]) {
+                setSelectedVideoQuality(String(info.videoQualities[0]));
+              } else {
+                setSelectedVideoQuality("best");
+              }
               clearReadyFile();
             }}
-            className={`group flex items-center gap-3 rounded-xl px-4 py-3 text-left transition-all duration-200 ${
+            className={`group flex items-center justify-center gap-2.5 rounded-xl px-4 py-3 text-sm font-bold transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-40 ${
               isVideo
                 ? "bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-lg shadow-indigo-600/25 ring-1 ring-white/20"
                 : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
             }`}
           >
-            <div
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
-                isVideo ? "bg-white/15 text-white" : "bg-white/[0.05] text-zinc-400 group-hover:text-white"
-              }`}
-            >
-              <Film className="h-4.5 w-4.5" aria-hidden="true" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-sm font-bold leading-tight">Video (MP4)</div>
-              <div
-                className={`truncate text-[11px] ${isVideo ? "text-indigo-100/85" : "text-zinc-500"}`}
-              >
-                8K / 4K / 1080p • Playlists
-              </div>
-            </div>
+            <Film className="h-4 w-4" aria-hidden="true" />
+            <span>Video (MP4)</span>
           </button>
 
           <button
             type="button"
             role="tab"
             aria-selected={!isVideo}
-            disabled={downloading}
+            disabled={downloading || Boolean(info && info.kind === "media" && !info.hasAudio)}
             onClick={() => {
               setMode("audio");
-              setSelectedAudioBitrate("320");
+              if (info?.audioBitrates?.[0]) {
+                setSelectedAudioBitrate(info.audioBitrates[0]);
+              }
               clearReadyFile();
             }}
-            className={`group flex items-center gap-3 rounded-xl px-4 py-3 text-left transition-all duration-200 ${
+            className={`group flex items-center justify-center gap-2.5 rounded-xl px-4 py-3 text-sm font-bold transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-40 ${
               !isVideo
                 ? "bg-gradient-to-br from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-600/25 ring-1 ring-white/20"
                 : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
             }`}
           >
-            <div
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
-                !isVideo
-                  ? "bg-white/15 text-white"
-                  : "bg-white/[0.05] text-zinc-400 group-hover:text-white"
-              }`}
-            >
-              <Music className="h-4.5 w-4.5" aria-hidden="true" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-sm font-bold leading-tight">Audio (MP3)</div>
-              <div
-                className={`truncate text-[11px] ${!isVideo ? "text-emerald-100/85" : "text-zinc-500"}`}
-              >
-                320 kbps + Cover • Playlists
-              </div>
-            </div>
+            <Music className="h-4 w-4" aria-hidden="true" />
+            <span>Audio (MP3)</span>
           </button>
         </div>
 
@@ -841,11 +828,7 @@ export default function HomePage() {
                   required
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder={
-                    isVideo
-                      ? "Paste video, Shorts, full playlist, reel, or image link..."
-                      : "Paste song, video, or full playlist link for 320 kbps MP3..."
-                  }
+                  placeholder="Paste video, playlist, audio, image, or direct file URL..."
                   disabled={loading || downloading}
                   className="w-full bg-transparent py-3 pl-3 pr-24 text-sm text-white placeholder-zinc-500 focus:outline-none disabled:opacity-60 sm:text-[15px]"
                 />
@@ -900,12 +883,12 @@ export default function HomePage() {
                 {loading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>Inspecting…</span>
+                    <span>Checking…</span>
                   </>
                 ) : (
                   <>
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>Fetch Media</span>
+                    <span>Fetch</span>
                   </>
                 )}
               </button>
@@ -921,18 +904,6 @@ export default function HomePage() {
               </div>
             )}
           </form>
-
-          {/* Supported Source Pills */}
-          <div className="mt-3.5 flex flex-wrap items-center justify-center gap-1.5">
-            {SUPPORTED_SOURCES.map((source) => (
-              <span
-                key={source}
-                className="rounded-full border border-white/[0.06] bg-white/[0.025] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400"
-              >
-                {source}
-              </span>
-            ))}
-          </div>
         </div>
 
         {/* Error Alert Banner */}
@@ -954,17 +925,17 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Media Result Studio Card */}
+        {/* Media Result Studio Card — Shows Strictly Available Content in the URL */}
         {info && (
           <section className="animate-fade-slide-up mx-auto mt-8 w-full max-w-2xl overflow-hidden rounded-3xl border border-white/12 bg-zinc-900/90 shadow-2xl shadow-black/70 backdrop-blur-xl">
-            {/* Single Video <-> Full Playlist Switch Banner */}
+            {/* Single Video <-> Full Playlist Switch Banner when URL contains both v= and list= */}
             {info.canSwitchPlaylist && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-white/[0.03] px-5 py-2.5 text-xs">
                 <span className="inline-flex items-center gap-2 text-zinc-300">
                   <ListVideo className="h-4 w-4 text-indigo-400" aria-hidden="true" />
                   {info.isPlaylist
-                    ? `Viewing full playlist (${info.playlistCount || 0} items)`
-                    : "This link belongs to a playlist — want to download the entire playlist?"}
+                    ? `Playlist view (${totalAvailableTracks} available tracks)`
+                    : "Playlist parameter detected in this link"}
                 </span>
                 <button
                   type="button"
@@ -972,7 +943,7 @@ export default function HomePage() {
                   onClick={() => void runFetchInfo(fetchedUrl, !info.isPlaylist)}
                   className="rounded-lg border border-white/15 bg-white/[0.07] px-3 py-1 font-semibold text-white transition hover:bg-white/15 disabled:opacity-50"
                 >
-                  {info.isPlaylist ? "Switch to Single Video" : "Load Full Playlist"}
+                  {info.isPlaylist ? "Show Single Item Only" : "Load Available Playlist"}
                 </button>
               </div>
             )}
@@ -1001,10 +972,10 @@ export default function HomePage() {
                   </div>
                 )}
 
-                {info.isPlaylist && info.playlistCount ? (
+                {info.isPlaylist && totalAvailableTracks > 0 ? (
                   <span className="absolute left-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-lg bg-indigo-600/90 px-2.5 py-0.5 text-xs font-bold text-white shadow backdrop-blur-md">
                     <ListVideo className="h-3.5 w-3.5" aria-hidden="true" />
-                    {info.playlistCount} Tracks
+                    {totalAvailableTracks} Available
                   </span>
                 ) : null}
 
@@ -1027,7 +998,7 @@ export default function HomePage() {
                     {info.isPlaylist ? (
                       <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-200">
                         <FolderArchive className="h-3 w-3" aria-hidden="true" />
-                        Full Playlist ZIP ({info.playlistCount || "All"} items)
+                        {totalAvailableTracks} Available Tracks
                       </span>
                     ) : info.kind === "direct" ? (
                       <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 text-xs font-semibold text-sky-300 uppercase">
@@ -1035,7 +1006,7 @@ export default function HomePage() {
                       </span>
                     ) : maxHeight ? (
                       <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2.5 py-0.5 text-xs font-semibold text-indigo-300">
-                        Up to {resolutionMeta(maxHeight).label} ({resolutionMeta(maxHeight).tag})
+                        Max Available: {maxHeight}p
                       </span>
                     ) : null}
                   </div>
@@ -1046,60 +1017,93 @@ export default function HomePage() {
                 </div>
 
                 {info.kind === "media" && (
-                  <div className="flex items-center gap-2 text-xs text-zinc-400">
-                    <span className="inline-flex items-center gap-1">
-                      <Zap className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                      {info.isPlaylist
-                        ? "Unlimited length • Skips unavailable items • ZIP64 archive"
-                        : isVideo
-                          ? "FFmpeg MP4 stream merge + 320k AAC"
-                          : "FFmpeg LAME 320k MP3 + ID3 metadata"}
-                    </span>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                    {info.hasVideo && (
+                      <span className="rounded-md bg-white/[0.05] px-2 py-0.5">
+                        Video: {info.videoQualities.length > 0 ? info.videoQualities.map((q) => `${q}p`).join(", ") : "Available"}
+                      </span>
+                    )}
+                    {info.hasAudio && (
+                      <span className="rounded-md bg-white/[0.05] px-2 py-0.5">
+                        Audio: {info.audioBitrates.map((b) => `${b}k`).join(", ")} MP3
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Scrollable Playlist Tracklist Preview */}
+            {/* Available Playlist Tracks with Checkboxes */}
             {info.isPlaylist && info.entries && info.entries.length > 0 && (
               <div className="border-t border-white/[0.08] bg-zinc-950/35 px-5 py-3.5 sm:px-6">
-                <button
-                  type="button"
-                  onClick={() => setShowTracks((v) => !v)}
-                  className="flex w-full items-center justify-between text-xs font-semibold text-zinc-300 transition hover:text-white"
-                >
-                  <span className="inline-flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowTracks((v) => !v)}
+                    className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-200 transition hover:text-white"
+                  >
                     <ListVideo className="h-4 w-4 text-zinc-400" aria-hidden="true" />
-                    Playlist Tracklist ({info.entries.length} items — all included)
-                  </span>
-                  {showTracks ? (
-                    <ChevronUp className="h-4 w-4 text-zinc-400" aria-hidden="true" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-zinc-400" aria-hidden="true" />
-                  )}
-                </button>
+                    <span>
+                      Available Tracks ({selectedCount} of {info.entries.length} selected)
+                    </span>
+                    {showTracks ? (
+                      <ChevronUp className="h-4 w-4 text-zinc-400" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-zinc-400" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={downloading}
+                    onClick={() => {
+                      if (selectedTrackIndices.length === info.entries!.length) {
+                        setSelectedTrackIndices([]);
+                      } else {
+                        setSelectedTrackIndices(info.entries!.map((e) => e.index));
+                      }
+                    }}
+                    className="text-xs font-semibold text-indigo-400 transition hover:text-indigo-300 disabled:opacity-50"
+                  >
+                    {selectedTrackIndices.length === info.entries.length
+                      ? "Deselect All"
+                      : "Select All Available"}
+                  </button>
+                </div>
 
                 {showTracks && (
-                  <div className="mt-3 max-h-52 space-y-1 overflow-y-auto pr-1">
-                    {info.entries.map((entry) => {
+                  <div className="mt-3 max-h-56 space-y-1 overflow-y-auto pr-1">
+                    {info.entries.map((entry, pos) => {
                       const d = formatDuration(entry.duration);
+                      const checked = selectedTrackIndices.includes(entry.index);
                       return (
-                        <div
+                        <label
                           key={`${entry.index}-${entry.id}`}
-                          className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.04] bg-white/[0.02] px-3 py-2 text-xs"
+                          className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs transition ${
+                            checked
+                              ? "border-white/10 bg-white/[0.04] text-zinc-100"
+                              : "border-white/[0.03] bg-transparent text-zinc-500"
+                          }`}
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={downloading}
+                              onChange={() => toggleTrackIndex(entry.index)}
+                              className="h-3.5 w-3.5 rounded accent-indigo-500"
+                            />
                             <span className="w-7 shrink-0 font-mono text-[11px] text-zinc-500 tabular-nums">
-                              {String(entry.index).padStart(3, "0")}
+                              {String(pos + 1).padStart(3, "0")}
                             </span>
-                            <span className="truncate font-medium text-zinc-200">{entry.title}</span>
+                            <span className="truncate font-medium">{entry.title}</span>
                           </div>
                           {d && (
                             <span className="shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums">
                               {d}
                             </span>
                           )}
-                        </div>
+                        </label>
                       );
                     })}
                   </div>
@@ -1107,7 +1111,7 @@ export default function HomePage() {
               </div>
             )}
 
-            {/* Quality Selection & Action Studio */}
+            {/* Strictly Available Quality Selection & Download Action */}
             <div className="border-t border-white/[0.08] bg-zinc-950/55 p-5 sm:p-6">
               {info.kind === "direct" ? (
                 <button
@@ -1125,154 +1129,150 @@ export default function HomePage() {
                     <>
                       <Download className="h-4.5 w-4.5" aria-hidden="true" />
                       <span>
-                        Download Original File ({(info.directExtension || "file").toUpperCase()})
+                        Download Available File ({(info.directExtension || "file").toUpperCase()})
                       </span>
                     </>
                   )}
                 </button>
               ) : isVideo ? (
-                /* Dedicated Video Quality Studio */
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
-                      <Tv className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                      {info.isPlaylist ? "Playlist Video Resolution (MP4 ZIP)" : "Select Video Resolution (MP4)"}
-                    </span>
-                    <span className="text-xs font-medium text-indigo-300">
-                      {info.isPlaylist
-                        ? "Applies to every video"
-                        : maxHeight
-                          ? `Max detected: ${maxHeight}p`
-                          : "Auto Best Stream"}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    <button
-                      type="button"
-                      disabled={downloading}
-                      onClick={() => setSelectedVideoQuality("best")}
-                      className={`relative flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
-                        selectedVideoQuality === "best"
-                          ? "border-indigo-400 bg-indigo-500/15 shadow-md shadow-indigo-500/10 ring-1 ring-indigo-400/50"
-                          : "border-white/10 bg-zinc-900/80 hover:border-white/25 hover:bg-zinc-900"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="inline-flex items-center gap-1 text-xs font-bold text-white">
-                          <Sparkles className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                          Max Quality
-                        </span>
-                        <span className="rounded-md bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-bold text-indigo-200">
-                          {info.isPlaylist ? "BEST" : maxHeight ? `${maxHeight}p` : "BEST"}
-                        </span>
-                      </div>
-                      <span className="mt-1.5 text-[11px] text-zinc-400">
-                        Highest video + 320k AAC
+                info.hasVideo ? (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
+                        <Tv className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                        Available Video Qualities (MP4)
                       </span>
-                    </button>
+                      {maxHeight && (
+                        <span className="text-xs font-medium text-indigo-300">
+                          Max in link: {maxHeight}p
+                        </span>
+                      )}
+                    </div>
 
-                    {info.videoQualities.map((h) => {
-                      const active = selectedVideoQuality === String(h);
-                      const meta = resolutionMeta(h);
-                      return (
-                        <button
-                          key={h}
-                          type="button"
-                          disabled={downloading}
-                          onClick={() => setSelectedVideoQuality(String(h))}
-                          className={`relative flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
-                            active
-                              ? "border-indigo-400 bg-indigo-500/15 shadow-md shadow-indigo-500/10 ring-1 ring-indigo-400/50"
-                              : "border-white/10 bg-zinc-900/80 hover:border-white/25 hover:bg-zinc-900"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-bold text-white tabular-nums">{meta.label}</span>
-                            <span
-                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                    {/* Render ONLY the exact resolutions detected in this link/playlist */}
+                    {info.videoQualities.length > 0 && (
+                      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                        {info.videoQualities.map((h, idx) => {
+                          const active = selectedVideoQuality === String(h);
+                          const isTop = idx === 0;
+                          const meta = resolutionMeta(h);
+                          return (
+                            <button
+                              key={h}
+                              type="button"
+                              disabled={downloading}
+                              onClick={() => setSelectedVideoQuality(String(h))}
+                              className={`relative flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
                                 active
-                                  ? "bg-indigo-500/25 text-indigo-200"
-                                  : "bg-white/[0.06] text-zinc-400"
+                                  ? "border-indigo-400 bg-indigo-500/15 shadow-md shadow-indigo-500/10 ring-1 ring-indigo-400/50"
+                                  : "border-white/10 bg-zinc-900/80 hover:border-white/25 hover:bg-zinc-900"
                               }`}
                             >
-                              {meta.tag}
-                            </span>
-                          </div>
-                          <span className="mt-1.5 text-[11px] text-zinc-400">MP4 • H.264 / HDR</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="inline-flex items-center gap-1 text-xs font-bold text-white tabular-nums">
+                                  {isTop && (
+                                    <Sparkles
+                                      className="h-3.5 w-3.5 text-indigo-400"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  {meta.label}
+                                </span>
+                                <span
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                    isTop
+                                      ? "bg-indigo-500/30 text-indigo-200"
+                                      : active
+                                        ? "bg-indigo-500/20 text-indigo-200"
+                                        : "bg-white/[0.06] text-zinc-400"
+                                  }`}
+                                >
+                                  {isTop ? `MAX • ${meta.tag}` : meta.tag}
+                                </span>
+                              </div>
+                              <span className="mt-1.5 text-[11px] text-zinc-400">MP4 Video</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
-                  <div className="flex flex-col gap-2.5 pt-1 sm:flex-row">
-                    <button
-                      type="button"
-                      disabled={downloading}
-                      onClick={() => void handleDownload("video", selectedVideoQuality)}
-                      className="inline-flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60"
-                    >
-                      {downloading ? (
-                        <>
-                          <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
-                          <span>
-                            {info.isPlaylist
-                              ? "Downloading full video playlist…"
-                              : "Downloading & merging MP4 stream…"}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          {info.isPlaylist ? (
-                            <FolderArchive className="h-4.5 w-4.5" aria-hidden="true" />
-                          ) : (
-                            <Download className="h-4.5 w-4.5" aria-hidden="true" />
-                          )}
-                          <span>
-                            {info.isPlaylist
-                              ? `Download Full Playlist (${info.playlistCount || "All"} Videos • ${
-                                  selectedVideoQuality === "best" ? "Max MP4" : `${selectedVideoQuality}p MP4`
-                                } ZIP)`
-                              : `Download Video (${
-                                  selectedVideoQuality === "best"
-                                    ? maxHeight
-                                      ? `Max ${maxHeight}p MP4`
-                                      : "Max Quality MP4"
-                                    : `${selectedVideoQuality}p MP4`
-                                })`}
-                          </span>
-                        </>
-                      )}
-                    </button>
-
-                    {downloading && (
+                    <div className="flex flex-col gap-2.5 pt-1 sm:flex-row">
                       <button
                         type="button"
-                        onClick={() => void handleCancelDownload()}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-zinc-900 px-4 py-3.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-200"
+                        disabled={downloading || (Boolean(info.isPlaylist) && selectedCount === 0)}
+                        onClick={() => void handleDownload("video", selectedVideoQuality)}
+                        className="inline-flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-55"
                       >
-                        <X className="h-4 w-4" aria-hidden="true" />
-                        <span>Cancel</span>
+                        {downloading ? (
+                          <>
+                            <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+                            <span>
+                              {info.isPlaylist
+                                ? "Downloading selected playlist videos…"
+                                : "Downloading & merging MP4…"}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            {info.isPlaylist ? (
+                              <FolderArchive className="h-4.5 w-4.5" aria-hidden="true" />
+                            ) : (
+                              <Download className="h-4.5 w-4.5" aria-hidden="true" />
+                            )}
+                            <span>
+                              {info.isPlaylist
+                                ? `Download ${selectedCount} Available ${selectedCount === 1 ? "Video" : "Videos"} (${
+                                    selectedVideoQuality === "best"
+                                      ? "MP4"
+                                      : `${selectedVideoQuality}p MP4`
+                                  } ZIP)`
+                                : `Download Video (${
+                                    selectedVideoQuality === "best"
+                                      ? "Available MP4"
+                                      : `${selectedVideoQuality}p MP4`
+                                  })`}
+                            </span>
+                          </>
+                        )}
                       </button>
-                    )}
+
+                      {downloading && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelDownload()}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-zinc-900 px-4 py-3.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-200"
+                        >
+                          <X className="h-4 w-4" aria-hidden="true" />
+                          <span>Cancel</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                /* Dedicated Audio Quality Studio */
+                ) : (
+                  <p className="text-center text-xs text-zinc-400">
+                    No video stream is available in this link. Switch to Audio (MP3) above.
+                  </p>
+                )
+              ) : info.hasAudio && info.audioBitrates.length > 0 ? (
+                /* Dedicated Audio Quality Studio — Strictly info.audioBitrates */
                 <div className="space-y-4">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
                       <Disc3 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                      {info.isPlaylist ? "Playlist Audio Bitrate (MP3 ZIP)" : "Select Audio Bitrate (MP3)"}
+                      Available Audio Qualities (MP3)
                     </span>
-                    <span className="text-xs font-medium text-emerald-300">
-                      Cover Art &amp; ID3 Included
-                    </span>
+                    {maxAudioBitrate && (
+                      <span className="text-xs font-medium text-emerald-300">
+                        Max: {maxAudioBitrate} kbps
+                      </span>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    {(["320", "256", "192", "128"] as const).map((bitrate) => {
+                    {info.audioBitrates.map((bitrate, idx) => {
                       const active = selectedAudioBitrate === bitrate;
+                      const isTop = idx === 0;
                       const tier = AUDIO_TIER_META[bitrate];
                       return (
                         <button
@@ -1287,10 +1287,12 @@ export default function HomePage() {
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-bold text-white tabular-nums">{tier.title}</span>
-                            {tier.badge && (
+                            <span className="text-xs font-bold text-white tabular-nums">
+                              {tier.title}
+                            </span>
+                            {isTop && (
                               <span className="rounded-md bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
-                                {tier.badge}
+                                MAX
                               </span>
                             )}
                           </div>
@@ -1303,17 +1305,17 @@ export default function HomePage() {
                   <div className="flex flex-col gap-2.5 pt-1 sm:flex-row">
                     <button
                       type="button"
-                      disabled={downloading}
+                      disabled={downloading || (Boolean(info.isPlaylist) && selectedCount === 0)}
                       onClick={() => void handleDownload("audio", selectedAudioBitrate)}
-                      className="inline-flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-emerald-600/25 transition hover:from-emerald-500 hover:to-teal-500 disabled:opacity-60"
+                      className="inline-flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-emerald-600/25 transition hover:from-emerald-500 hover:to-teal-500 disabled:opacity-55"
                     >
                       {downloading ? (
                         <>
                           <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
                           <span>
                             {info.isPlaylist
-                              ? `Extracting full MP3 playlist (${selectedAudioBitrate} kbps)…`
-                              : `Extracting ${selectedAudioBitrate} kbps studio MP3…`}
+                              ? `Extracting ${selectedCount} playlist MP3s…`
+                              : `Extracting ${selectedAudioBitrate} kbps MP3…`}
                           </span>
                         </>
                       ) : (
@@ -1325,7 +1327,7 @@ export default function HomePage() {
                           )}
                           <span>
                             {info.isPlaylist
-                              ? `Download Full Playlist (${info.playlistCount || "All"} MP3s • ${selectedAudioBitrate} kbps ZIP)`
+                              ? `Download ${selectedCount} Available ${selectedCount === 1 ? "MP3" : "MP3s"} (${selectedAudioBitrate} kbps ZIP)`
                               : `Download Audio (${selectedAudioBitrate} kbps MP3)`}
                           </span>
                         </>
@@ -1344,6 +1346,10 @@ export default function HomePage() {
                     )}
                   </div>
                 </div>
+              ) : (
+                <p className="text-center text-xs text-zinc-400">
+                  No audio stream is available in this link. Switch to Video (MP4) above.
+                </p>
               )}
 
               {/* Live Track-by-Track Playlist Progress OR Single File Progress */}
@@ -1434,42 +1440,6 @@ export default function HomePage() {
             </div>
           </section>
         )}
-
-        {/* Studio Capabilities Bento Section */}
-        <section className="mx-auto mt-14 grid w-full max-w-4xl gap-4 sm:grid-cols-3">
-          <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
-            <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-400">
-              <Layers className="h-4.5 w-4.5" aria-hidden="true" />
-            </div>
-            <h3 className="text-sm font-bold text-white">Separate Video &amp; Audio Pipelines</h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              Dedicated MP4 merging up to 8K/4K with 320k AAC sound, or pure 320 kbps MP3 extraction
-              with cover art.
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
-            <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
-              <ListVideo className="h-4.5 w-4.5" aria-hidden="true" />
-            </div>
-            <h3 className="text-sm font-bold text-white">Unlimited Full Playlists (ZIP64)</h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              Download entire playlists of any track count into a numbered MP4 or 320k MP3 ZIP64
-              archive with live track progress.
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
-            <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/10 text-sky-400">
-              <ShieldCheck className="h-4.5 w-4.5" aria-hidden="true" />
-            </div>
-            <h3 className="text-sm font-bold text-white">SSRF-Protected &amp; Auto-Cleaned</h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              Strict URL validation, rate limiting, and automatic cleanup of temporary server files
-              once your download completes.
-            </p>
-          </div>
-        </section>
       </main>
 
       {/* Footer */}

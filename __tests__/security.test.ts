@@ -8,10 +8,11 @@ import {
   isBlockedIp,
   resetRateLimitForTest,
   sanitizeFilename,
+  validatePlaylistItems,
   validateQuality,
   validateUrlSyntax,
 } from "@/lib/security";
-import { classifyPlaylistUrl, mapYtdlpError } from "@/lib/media";
+import { classifyPlaylistUrl, isAvailablePlaylistEntry, mapYtdlpError } from "@/lib/media";
 import { createZipFromFiles } from "@/lib/zip";
 
 describe("security & playlist checklist", () => {
@@ -124,6 +125,22 @@ describe("security & playlist checklist", () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("filters out deleted/private playlist items and validates track indices", () => {
+    expect(isAvailablePlaylistEntry({ id: "abc", title: "Valid Song" })).toBe(true);
+    expect(isAvailablePlaylistEntry({ id: "del", title: "[Deleted video]" })).toBe(false);
+    expect(isAvailablePlaylistEntry({ id: "prv", title: "[Private video]" })).toBe(false);
+    expect(
+      isAvailablePlaylistEntry({ id: "p2", title: "Locked", availability: "private" }),
+    ).toBe(false);
+
+    expect(validatePlaylistItems("3, 1, 2, 3")).toEqual({
+      valid: true,
+      items: "1,2,3",
+      count: 3,
+    });
+    expect(validatePlaylistItems("1; rm -rf /").valid).toBe(false);
   });
 
   it("sanitizes filenames and maps yt-dlp errors clearly", () => {

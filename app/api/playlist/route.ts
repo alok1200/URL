@@ -3,6 +3,7 @@ import {
   buildCorsHeaders,
   checkRateLimit,
   getClientIp,
+  validatePlaylistItems,
   validateQuality,
   validateSafeUrl,
   verifyCaptchaToken,
@@ -37,6 +38,7 @@ export async function POST(request: Request) {
     quality?: string;
     title?: string;
     expectedTotal?: number;
+    playlistItems?: string;
     captcha?: string;
   };
 
@@ -75,13 +77,23 @@ export async function POST(request: Request) {
     );
   }
 
+  const itemsCheck = validatePlaylistItems(body.playlistItems);
+  if (!itemsCheck.valid) {
+    return NextResponse.json(
+      { error: itemsCheck.error || "Invalid playlist selection." },
+      { status: 400, headers: cors },
+    );
+  }
+
   const started = await startPlaylistJob({
     url: urlCheck.url,
     mode,
     height: qualityCheck.height,
     audioBitrate: qualityCheck.audioBitrate,
     titleHint: body.title,
-    expectedTotal: typeof body.expectedTotal === "number" ? body.expectedTotal : undefined,
+    expectedTotal:
+      itemsCheck.count ?? (typeof body.expectedTotal === "number" ? body.expectedTotal : undefined),
+    playlistItems: itemsCheck.items,
   });
 
   if ("error" in started) {
