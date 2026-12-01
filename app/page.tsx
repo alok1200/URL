@@ -7,15 +7,19 @@ import {
   ArrowDownToLine,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Clock,
   Disc3,
   Download,
   Film,
+  FolderArchive,
   Globe,
   Image as ImageIcon,
   Layers,
   Link2,
+  ListVideo,
   Loader2,
   Music,
   ShieldCheck,
@@ -24,6 +28,13 @@ import {
   X,
   Zap,
 } from "lucide-react";
+
+interface PlaylistEntry {
+  index: number;
+  id: string;
+  title: string;
+  duration: number | null;
+}
 
 interface MediaInfoResponse {
   title: string;
@@ -36,6 +47,23 @@ interface MediaInfoResponse {
   hasVideo: boolean;
   videoQualities: number[];
   audioBitrates: Array<"320" | "256" | "192" | "128">;
+  isPlaylist?: boolean;
+  canSwitchPlaylist?: boolean;
+  playlistCount?: number;
+  entries?: PlaylistEntry[];
+}
+
+interface PlaylistJobProgress {
+  jobId: string;
+  state: "downloading" | "zipping" | "ready" | "error" | "cancelled";
+  currentItem: number;
+  totalItems: number;
+  itemPercent: number;
+  currentTitle: string;
+  completedFiles: number;
+  filename: string;
+  size: number;
+  error?: string;
 }
 
 function formatDuration(sec: number | null): string | null {
@@ -52,6 +80,9 @@ function formatDuration(sec: number | null): string | null {
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -77,11 +108,11 @@ const AUDIO_TIER_META: Record<
 
 const SUPPORTED_SOURCES = [
   "YouTube 4K / 8K",
+  "Full Playlists (Unlimited)",
   "Instagram Reels",
   "TikTok",
   "X / Twitter",
   "Google Images",
-  "Direct MP4 & JPG",
 ];
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
@@ -110,13 +141,20 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [pasted, setPasted] = useState(false);
+  const [showTracks, setShowTracks] = useState(true);
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [error, setError] = useState("");
-  const [readyFile, setReadyFile] = useState<{ blobUrl: string; filename: string; size: number } | null>(
-    null,
-  );
+  const [playlistProgress, setPlaylistProgress] = useState<PlaylistJobProgress | null>(null);
+  const [readyFile, setReadyFile] = useState<{
+    downloadHref: string;
+    filename: string;
+    size: number;
+    isObjectUrl: boolean;
+  } | null>(null);
 
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const activePlaylistJobRef = useRef<string | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -135,15 +173,25 @@ export default function HomePage() {
 
   useEffect(() => {
     return () => {
-      if (readyFile?.blobUrl) {
-        URL.revokeObjectURL(readyFile.blobUrl);
+      if (readyFile?.isObjectUrl && readyFile.downloadHref) {
+        URL.revokeObjectURL(readyFile.downloadHref);
+      }
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
       }
     };
   }, [readyFile]);
 
+  function stopPolling() {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }
+
   function clearReadyFile() {
-    if (readyFile?.blobUrl) {
-      URL.revokeObjectURL(readyFile.blobUrl);
+    if (readyFile?.isObjectUrl && readyFile.downloadHref) {
+      URL.revokeObjectURL(readyFile.downloadHref);
     }
     setReadyFile(null);
   }
@@ -162,26 +210,37 @@ export default function HomePage() {
     }
   }
 
-  function handleCancelDownload() {
+  async function handleCancelDownload() {
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
+    stopPolling();
+
+    const jobId = activePlaylistJobRef.current;
+    activePlaylistJobRef.current = null;
+    setPlaylistProgress(null);
     setDownloading(false);
+
+    if (jobId) {
+      await fetch(apiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`), {
+        method: "DELETE",
+      }).catch(() => {});
+    }
   }
 
-  async function handleFetch(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = url.trim();
-    if (!trimmed) return;
-
+  async function runFetchInfo(targetLink: string, playlistOverride?: boolean) {
     setLoading(true);
     setError("");
-    setInfo(null);
     clearReadyFile();
+    setPlaylistProgress(null);
     setSelectedVideoQuality("best");
     setSelectedAudioBitrate("320");
 
     try {
-      const res = await fetch(apiUrl(`/api/info?url=${encodeURIComponent(trimmed)}`));
+      const query = new URLSearchParams({ url: targetLink });
+      if (playlistOverride === true) query.set("playlist", "1");
+      if (playlistOverride === false) query.set("playlist", "0");
+
+      const res = await fetch(apiUrl(`/api/info?${query.toString()}`));
       const rawText = await res.text();
       const data = parseJsonSafe(rawText);
 
@@ -206,19 +265,139 @@ export default function HomePage() {
 
       const parsedInfo = data as unknown as MediaInfoResponse;
       setInfo(parsedInfo);
-      setFetchedUrl(trimmed);
+      setFetchedUrl(targetLink);
+      setShowTracks(true);
       if (parsedInfo.kind === "media" && !parsedInfo.hasVideo) {
         setMode("audio");
       }
     } catch (err) {
+      setInfo(null);
       setError(err instanceof Error ? err.message : "Could not fetch media info.");
     } finally {
       setLoading(false);
     }
   }
 
+  async function handleFetch(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    await runFetchInfo(trimmed);
+  }
+
+  async function handlePlaylistDownload(targetMode: "video" | "audio", quality: string) {
+    if (!info || downloading) return;
+    setDownloading(true);
+    setError("");
+    clearReadyFile();
+    setPlaylistProgress({
+      jobId: "",
+      state: "downloading",
+      currentItem: 1,
+      totalItems: info.playlistCount || 0,
+      itemPercent: 0,
+      currentTitle: "Starting full playlist download…",
+      completedFiles: 0,
+      filename: `${info.title}.zip`,
+      size: 0,
+    });
+
+    try {
+      const startRes = await fetch(apiUrl("/api/playlist"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: fetchedUrl,
+          mode: targetMode,
+          quality,
+          title: info.title,
+          expectedTotal: info.playlistCount || undefined,
+        }),
+      });
+
+      const startRaw = await startRes.text();
+      const startData = parseJsonSafe(startRaw);
+      if (!startRes.ok || typeof startData?.jobId !== "string") {
+        throw new Error(
+          typeof startData?.error === "string"
+            ? startData.error
+            : `Failed to start playlist download (HTTP ${startRes.status}).`,
+        );
+      }
+
+      const jobId = startData.jobId;
+      activePlaylistJobRef.current = jobId;
+
+      // Poll live job status every 1.1s until ready, failed, or cancelled (no idle HTTP timeout!)
+      await new Promise<void>((resolve, reject) => {
+        const checkStatus = async () => {
+          try {
+            const pollRes = await fetch(apiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`));
+            const pollRaw = await pollRes.text();
+            const snap = parseJsonSafe(pollRaw) as unknown as PlaylistJobProgress | null;
+            if (!pollRes.ok || !snap) {
+              stopPolling();
+              reject(new Error("Playlist download session ended unexpectedly."));
+              return;
+            }
+
+            setPlaylistProgress(snap);
+
+            if (snap.state === "ready") {
+              stopPolling();
+              activePlaylistJobRef.current = null;
+              const fileHref = apiUrl(`/api/playlist/file?jobId=${encodeURIComponent(jobId)}`);
+              setReadyFile({
+                downloadHref: fileHref,
+                filename: snap.filename,
+                size: snap.size,
+                isObjectUrl: false,
+              });
+
+              // Stream directly to browser Downloads (zero JS memory usage even for multi-GB ZIPs)
+              const a = document.createElement("a");
+              a.href = fileHref;
+              a.download = snap.filename;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              resolve();
+            } else if (snap.state === "error") {
+              stopPolling();
+              activePlaylistJobRef.current = null;
+              reject(new Error(snap.error || "Playlist download failed."));
+            } else if (snap.state === "cancelled") {
+              stopPolling();
+              activePlaylistJobRef.current = null;
+              resolve();
+            }
+          } catch (pollErr) {
+            stopPolling();
+            reject(pollErr);
+          }
+        };
+
+        void checkStatus();
+        pollTimerRef.current = setInterval(() => {
+          void checkStatus();
+        }, 1100);
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Playlist download failed.");
+    } finally {
+      stopPolling();
+      setPlaylistProgress(null);
+      setDownloading(false);
+    }
+  }
+
   async function handleDownload(targetMode: "video" | "audio" | "direct", quality: string) {
     if (!info || downloading) return;
+    if (info.isPlaylist && (targetMode === "video" || targetMode === "audio")) {
+      await handlePlaylistDownload(targetMode, quality);
+      return;
+    }
+
     setDownloading(true);
     setError("");
     clearReadyFile();
@@ -266,7 +445,12 @@ export default function HomePage() {
         : asciiMatch?.[1] || `download.${ext}`;
 
       const blobUrl = URL.createObjectURL(blob);
-      setReadyFile({ blobUrl, filename, size: blob.size });
+      setReadyFile({
+        downloadHref: blobUrl,
+        filename,
+        size: blob.size,
+        isObjectUrl: true,
+      });
 
       const a = document.createElement("a");
       a.href = blobUrl;
@@ -289,12 +473,26 @@ export default function HomePage() {
   const maxHeight = info?.videoQualities?.[0];
   const durationText = info ? formatDuration(info.duration) : null;
 
+  const overallPlaylistPct =
+    playlistProgress && playlistProgress.totalItems > 0
+      ? playlistProgress.state === "zipping"
+        ? 99
+        : Math.min(
+            99,
+            Math.round(
+              (((playlistProgress.currentItem - 1) + playlistProgress.itemPercent / 100) /
+                playlistProgress.totalItems) *
+                100,
+            ),
+          )
+      : null;
+
   return (
     <div className="relative flex min-h-screen flex-col overflow-x-clip bg-[#07070a] text-zinc-100">
       {/* Ambient Mode-Reactive Spotlights & Grid */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
         <div
-          className={` -top-48 left-1/2 absolute h-[520px] w-[920px] -translate-x-1/2 rounded-full blur-[135px] transition-colors duration-700 ${
+          className={`-top-48 left-1/2 absolute h-[520px] w-[920px] -translate-x-1/2 rounded-full blur-[135px] transition-colors duration-700 ${
             isVideo
               ? "bg-gradient-to-tr from-indigo-600/25 via-violet-600/15 to-sky-500/10"
               : "bg-gradient-to-tr from-emerald-600/25 via-teal-500/15 to-cyan-500/10"
@@ -356,14 +554,16 @@ export default function HomePage() {
           >
             <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
-              {isVideo ? "Dedicated Video Studio • Up to 8K MP4" : "Dedicated Audio Studio • 320 kbps MP3"}
+              {isVideo
+                ? "Dedicated Video Studio • Up to 8K MP4 & Full Playlists"
+                : "Dedicated Audio Studio • 320 kbps MP3 & Full Playlists"}
             </span>
           </div>
 
           <h1 className="text-3xl font-extrabold tracking-tight text-white sm:text-5xl sm:leading-[1.12]">
             {isVideo ? (
               <>
-                Save Any Video in{" "}
+                Save Any Video or Playlist in{" "}
                 <span className="bg-gradient-to-r from-indigo-300 via-violet-300 to-sky-300 bg-clip-text text-transparent">
                   Maximum Quality
                 </span>
@@ -380,8 +580,8 @@ export default function HomePage() {
 
           <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
             {isVideo
-              ? "Paste a link from YouTube, Instagram, X, Google Images, or any direct file to merge highest-bitrate MP4 video with 320k AAC sound."
-              : "Convert music videos, podcasts, reels, and streams directly into crystal-clear 320 kbps MP3 with embedded cover art."}
+              ? "Paste a single video, Shorts, reel, image, or an entire playlist of any length to download max-bitrate MP4 video."
+              : "Convert single songs or entire playlists of any size directly into 320 kbps MP3 with embedded cover art."}
           </p>
         </div>
 
@@ -419,7 +619,7 @@ export default function HomePage() {
               <div
                 className={`truncate text-[11px] ${isVideo ? "text-indigo-100/85" : "text-zinc-500"}`}
               >
-                8K / 4K / 1080p HD
+                8K / 4K / 1080p • Playlists
               </div>
             </div>
           </button>
@@ -454,7 +654,7 @@ export default function HomePage() {
               <div
                 className={`truncate text-[11px] ${!isVideo ? "text-emerald-100/85" : "text-zinc-500"}`}
               >
-                320 kbps + Cover Art
+                320 kbps + Cover • Playlists
               </div>
             </div>
           </button>
@@ -488,8 +688,8 @@ export default function HomePage() {
                   onChange={(e) => setUrl(e.target.value)}
                   placeholder={
                     isVideo
-                      ? "Paste YouTube, Instagram reel, Google image, or direct link..."
-                      : "Paste video, song, or reel link to extract 320 kbps MP3..."
+                      ? "Paste video, Shorts, full playlist, reel, or image link..."
+                      : "Paste song, video, or full playlist link for 320 kbps MP3..."
                   }
                   disabled={loading || downloading}
                   className="w-full bg-transparent py-3 pl-3 pr-24 text-sm text-white placeholder-zinc-500 focus:outline-none disabled:opacity-60 sm:text-[15px]"
@@ -556,7 +756,6 @@ export default function HomePage() {
               </button>
             </div>
 
-            {/* Indeterminate Bottom Shimmer Bar while Fetching */}
             {loading && (
               <div className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-white/5">
                 <div
@@ -603,6 +802,26 @@ export default function HomePage() {
         {/* Media Result Studio Card */}
         {info && (
           <section className="animate-fade-slide-up mx-auto mt-8 w-full max-w-2xl overflow-hidden rounded-3xl border border-white/12 bg-zinc-900/90 shadow-2xl shadow-black/70 backdrop-blur-xl">
+            {/* Single Video <-> Full Playlist Switch Banner when URL contains both v= and list= */}
+            {info.canSwitchPlaylist && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-white/[0.03] px-5 py-2.5 text-xs">
+                <span className="inline-flex items-center gap-2 text-zinc-300">
+                  <ListVideo className="h-4 w-4 text-indigo-400" aria-hidden="true" />
+                  {info.isPlaylist
+                    ? `Viewing full playlist (${info.playlistCount || 0} items)`
+                    : "This link belongs to a playlist — want to download the entire playlist?"}
+                </span>
+                <button
+                  type="button"
+                  disabled={loading || downloading}
+                  onClick={() => void runFetchInfo(fetchedUrl, !info.isPlaylist)}
+                  className="rounded-lg border border-white/15 bg-white/[0.07] px-3 py-1 font-semibold text-white transition hover:bg-white/15 disabled:opacity-50"
+                >
+                  {info.isPlaylist ? "Switch to Single Video" : "Load Full Playlist"}
+                </button>
+              </div>
+            )}
+
             {/* Media Preview Header */}
             <div className="flex flex-col gap-5 p-5 sm:flex-row sm:p-6">
               <div className="group relative aspect-video w-full shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-zinc-950 sm:w-64">
@@ -617,6 +836,8 @@ export default function HomePage() {
                   <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-900 to-zinc-950 text-zinc-600">
                     {info.kind === "direct" ? (
                       <ImageIcon className="h-11 w-11" aria-hidden="true" />
+                    ) : info.isPlaylist ? (
+                      <ListVideo className="h-11 w-11" aria-hidden="true" />
                     ) : isVideo ? (
                       <Film className="h-11 w-11" aria-hidden="true" />
                     ) : (
@@ -624,6 +845,13 @@ export default function HomePage() {
                     )}
                   </div>
                 )}
+
+                {info.isPlaylist && info.playlistCount ? (
+                  <span className="absolute left-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-lg bg-indigo-600/90 px-2.5 py-0.5 text-xs font-bold text-white shadow backdrop-blur-md">
+                    <ListVideo className="h-3.5 w-3.5" aria-hidden="true" />
+                    {info.playlistCount} Tracks
+                  </span>
+                ) : null}
 
                 {durationText && (
                   <span className="absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-lg bg-black/80 px-2 py-0.5 text-xs font-semibold text-zinc-100 tabular-nums backdrop-blur-md">
@@ -641,7 +869,12 @@ export default function HomePage() {
                       {info.site}
                     </span>
 
-                    {info.kind === "direct" ? (
+                    {info.isPlaylist ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-200">
+                        <FolderArchive className="h-3 w-3" aria-hidden="true" />
+                        Full Playlist ZIP ({info.playlistCount || "All"} items)
+                      </span>
+                    ) : info.kind === "direct" ? (
                       <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 text-xs font-semibold text-sky-300 uppercase">
                         Direct {info.directExtension || "File"}
                       </span>
@@ -661,14 +894,63 @@ export default function HomePage() {
                   <div className="flex items-center gap-2 text-xs text-zinc-400">
                     <span className="inline-flex items-center gap-1">
                       <Zap className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                      {isVideo
-                        ? "FFmpeg MP4 stream merge + 320k AAC"
-                        : "FFmpeg LAME 320k MP3 + ID3 metadata"}
+                      {info.isPlaylist
+                        ? "Unlimited length • Skips unavailable items • ZIP64 archive"
+                        : isVideo
+                          ? "FFmpeg MP4 stream merge + 320k AAC"
+                          : "FFmpeg LAME 320k MP3 + ID3 metadata"}
                     </span>
                   </div>
                 )}
               </div>
             </div>
+
+            {/* Scrollable Playlist Tracklist Preview */}
+            {info.isPlaylist && info.entries && info.entries.length > 0 && (
+              <div className="border-t border-white/[0.08] bg-zinc-950/35 px-5 py-3.5 sm:px-6">
+                <button
+                  type="button"
+                  onClick={() => setShowTracks((v) => !v)}
+                  className="flex w-full items-center justify-between text-xs font-semibold text-zinc-300 transition hover:text-white"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <ListVideo className="h-4 w-4 text-zinc-400" aria-hidden="true" />
+                    Playlist Tracklist ({info.entries.length} items — all included)
+                  </span>
+                  {showTracks ? (
+                    <ChevronUp className="h-4 w-4 text-zinc-400" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-zinc-400" aria-hidden="true" />
+                  )}
+                </button>
+
+                {showTracks && (
+                  <div className="mt-3 max-h-52 space-y-1 overflow-y-auto pr-1">
+                    {info.entries.map((entry) => {
+                      const d = formatDuration(entry.duration);
+                      return (
+                        <div
+                          key={`${entry.index}-${entry.id}`}
+                          className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.04] bg-white/[0.02] px-3 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span className="w-7 shrink-0 font-mono text-[11px] text-zinc-500 tabular-nums">
+                              {String(entry.index).padStart(3, "0")}
+                            </span>
+                            <span className="truncate font-medium text-zinc-200">{entry.title}</span>
+                          </div>
+                          {d && (
+                            <span className="shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums">
+                              {d}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Quality Selection & Action Studio */}
             <div className="border-t border-white/[0.08] bg-zinc-950/55 p-5 sm:p-6">
@@ -699,15 +981,18 @@ export default function HomePage() {
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
                       <Tv className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                      Select Video Resolution (MP4)
+                      {info.isPlaylist ? "Playlist Video Resolution (MP4 ZIP)" : "Select Video Resolution (MP4)"}
                     </span>
                     <span className="text-xs font-medium text-indigo-300">
-                      {maxHeight ? `Max detected: ${maxHeight}p` : "Auto Best Stream"}
+                      {info.isPlaylist
+                        ? "Applies to every video"
+                        : maxHeight
+                          ? `Max detected: ${maxHeight}p`
+                          : "Auto Best Stream"}
                     </span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    {/* Max Quality Featured Card */}
                     <button
                       type="button"
                       disabled={downloading}
@@ -724,7 +1009,7 @@ export default function HomePage() {
                           Max Quality
                         </span>
                         <span className="rounded-md bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-bold text-indigo-200">
-                          {maxHeight ? `${maxHeight}p` : "BEST"}
+                          {info.isPlaylist ? "BEST" : maxHeight ? `${maxHeight}p` : "BEST"}
                         </span>
                       </div>
                       <span className="mt-1.5 text-[11px] text-zinc-400">
@@ -775,19 +1060,31 @@ export default function HomePage() {
                       {downloading ? (
                         <>
                           <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
-                          <span>Downloading &amp; merging MP4 stream…</span>
+                          <span>
+                            {info.isPlaylist
+                              ? "Downloading full video playlist…"
+                              : "Downloading & merging MP4 stream…"}
+                          </span>
                         </>
                       ) : (
                         <>
-                          <Download className="h-4.5 w-4.5" aria-hidden="true" />
+                          {info.isPlaylist ? (
+                            <FolderArchive className="h-4.5 w-4.5" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-4.5 w-4.5" aria-hidden="true" />
+                          )}
                           <span>
-                            Download Video (
-                            {selectedVideoQuality === "best"
-                              ? maxHeight
-                                ? `Max ${maxHeight}p MP4`
-                                : "Max Quality MP4"
-                              : `${selectedVideoQuality}p MP4`}
-                            )
+                            {info.isPlaylist
+                              ? `Download Full Playlist (${info.playlistCount || "All"} Videos • ${
+                                  selectedVideoQuality === "best" ? "Max MP4" : `${selectedVideoQuality}p MP4`
+                                } ZIP)`
+                              : `Download Video (${
+                                  selectedVideoQuality === "best"
+                                    ? maxHeight
+                                      ? `Max ${maxHeight}p MP4`
+                                      : "Max Quality MP4"
+                                    : `${selectedVideoQuality}p MP4`
+                                })`}
                           </span>
                         </>
                       )}
@@ -796,7 +1093,7 @@ export default function HomePage() {
                     {downloading && (
                       <button
                         type="button"
-                        onClick={handleCancelDownload}
+                        onClick={() => void handleCancelDownload()}
                         className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-zinc-900 px-4 py-3.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-200"
                       >
                         <X className="h-4 w-4" aria-hidden="true" />
@@ -811,7 +1108,7 @@ export default function HomePage() {
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
                       <Disc3 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                      Select Audio Bitrate (MP3)
+                      {info.isPlaylist ? "Playlist Audio Bitrate (MP3 ZIP)" : "Select Audio Bitrate (MP3)"}
                     </span>
                     <span className="text-xs font-medium text-emerald-300">
                       Cover Art &amp; ID3 Included
@@ -858,12 +1155,24 @@ export default function HomePage() {
                       {downloading ? (
                         <>
                           <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
-                          <span>Extracting {selectedAudioBitrate} kbps studio MP3…</span>
+                          <span>
+                            {info.isPlaylist
+                              ? `Extracting full MP3 playlist (${selectedAudioBitrate} kbps)…`
+                              : `Extracting ${selectedAudioBitrate} kbps studio MP3…`}
+                          </span>
                         </>
                       ) : (
                         <>
-                          <Music className="h-4.5 w-4.5" aria-hidden="true" />
-                          <span>Download Audio ({selectedAudioBitrate} kbps MP3)</span>
+                          {info.isPlaylist ? (
+                            <FolderArchive className="h-4.5 w-4.5" aria-hidden="true" />
+                          ) : (
+                            <Music className="h-4.5 w-4.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {info.isPlaylist
+                              ? `Download Full Playlist (${info.playlistCount || "All"} MP3s • ${selectedAudioBitrate} kbps ZIP)`
+                              : `Download Audio (${selectedAudioBitrate} kbps MP3)`}
+                          </span>
                         </>
                       )}
                     </button>
@@ -871,7 +1180,7 @@ export default function HomePage() {
                     {downloading && (
                       <button
                         type="button"
-                        onClick={handleCancelDownload}
+                        onClick={() => void handleCancelDownload()}
                         className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-zinc-900 px-4 py-3.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-200"
                       >
                         <X className="h-4 w-4" aria-hidden="true" />
@@ -882,19 +1191,61 @@ export default function HomePage() {
                 </div>
               )}
 
-              {/* Active Download Progress Bar */}
+              {/* Live Track-by-Track Playlist Progress OR Single File Progress */}
               {downloading && (
-                <div className="mt-4 space-y-1.5">
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
-                    <div
-                      className={`animate-indeterminate h-full w-1/3 rounded-full ${
-                        isVideo ? "bg-indigo-400" : "bg-emerald-400"
-                      }`}
-                    />
-                  </div>
-                  <p className="text-center text-[11px] text-zinc-400">
-                    Preparing file on server — temporary copy will be deleted immediately after transfer.
-                  </p>
+                <div className="mt-4 space-y-2 rounded-2xl border border-white/[0.08] bg-zinc-900/75 p-4">
+                  {playlistProgress ? (
+                    <>
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-white">
+                          {playlistProgress.state === "zipping"
+                            ? "Creating ZIP64 Archive…"
+                            : playlistProgress.totalItems > 0
+                              ? `Track ${playlistProgress.currentItem} of ${playlistProgress.totalItems}`
+                              : `Downloading Track #${playlistProgress.currentItem}`}
+                        </span>
+                        <span className="font-mono text-zinc-300 tabular-nums">
+                          {overallPlaylistPct !== null
+                            ? `${overallPlaylistPct}% overall`
+                            : `${Math.round(playlistProgress.itemPercent)}%`}
+                        </span>
+                      </div>
+
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                        {overallPlaylistPct !== null ? (
+                          <div
+                            style={{ width: `${Math.max(4, overallPlaylistPct)}%` }}
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              isVideo ? "bg-indigo-400" : "bg-emerald-400"
+                            }`}
+                          />
+                        ) : (
+                          <div
+                            className={`animate-indeterminate h-full w-1/3 rounded-full ${
+                              isVideo ? "bg-indigo-400" : "bg-emerald-400"
+                            }`}
+                          />
+                        )}
+                      </div>
+
+                      <p className="truncate text-[11px] text-zinc-400">
+                        {playlistProgress.currentTitle}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
+                        <div
+                          className={`animate-indeterminate h-full w-1/3 rounded-full ${
+                            isVideo ? "bg-indigo-400" : "bg-emerald-400"
+                          }`}
+                        />
+                      </div>
+                      <p className="text-center text-[11px] text-zinc-400">
+                        Preparing file on server — temporary copy will be deleted immediately after transfer.
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -916,7 +1267,7 @@ export default function HomePage() {
                     </div>
                   </div>
                   <a
-                    href={readyFile.blobUrl}
+                    href={readyFile.downloadHref}
                     download={readyFile.filename}
                     className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 font-bold text-white shadow transition hover:bg-emerald-500"
                   >
@@ -944,12 +1295,12 @@ export default function HomePage() {
 
           <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
             <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
-              <Globe className="h-4.5 w-4.5" aria-hidden="true" />
+              <ListVideo className="h-4.5 w-4.5" aria-hidden="true" />
             </div>
-            <h3 className="text-sm font-bold text-white">1,000+ Sites &amp; Direct Media</h3>
+            <h3 className="text-sm font-bold text-white">Unlimited Full Playlists (ZIP64)</h3>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              Supports major video platforms, social reels, Google Images links, OpenGraph pages, and
-              direct file URLs.
+              Download entire playlists of any track count into a numbered MP4 or 320k MP3 ZIP64
+              archive with live track progress.
             </p>
           </div>
 
@@ -959,8 +1310,8 @@ export default function HomePage() {
             </div>
             <h3 className="text-sm font-bold text-white">SSRF-Protected &amp; Auto-Cleaned</h3>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              Strict URL validation, rate limiting, and instant deletion of temporary server files as
-              soon as your download completes.
+              Strict URL validation, rate limiting, and automatic cleanup of temporary server files
+              once your download completes.
             </p>
           </div>
         </section>

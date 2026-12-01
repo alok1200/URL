@@ -5,11 +5,13 @@ export type DownloadMode = "video" | "audio" | "direct";
 export type AudioBitrate = "320" | "256" | "192" | "128";
 
 export const ALLOWED_AUDIO_BITRATES: readonly AudioBitrate[] = ["320", "256", "192", "128"];
-export const MAX_FILESIZE_MB = Number(process.env.MAX_FILESIZE_MB || 500);
-export const MAX_DURATION_SEC = Number(process.env.MAX_DURATION_MIN || 180) * 60;
-export const DOWNLOAD_TIMEOUT_MS = Number(process.env.DOWNLOAD_TIMEOUT_MS || 10 * 60 * 1000);
+// 0 = unlimited by default so full playlists and long videos of any length succeed
+export const MAX_FILESIZE_MB = Number(process.env.MAX_FILESIZE_MB || 0);
+export const MAX_DURATION_SEC = Number(process.env.MAX_DURATION_MIN || 0) * 60;
+// Inactivity timeout in ms (resets whenever active download progress arrives; default 15 min)
+export const DOWNLOAD_TIMEOUT_MS = Number(process.env.DOWNLOAD_TIMEOUT_MS || 15 * 60 * 1000);
 export const MAX_CONCURRENT_DOWNLOADS = Number(process.env.MAX_CONCURRENT_DOWNLOADS || 3);
-export const RATE_LIMIT_PER_MIN = Number(process.env.RATE_LIMIT_PER_MIN || 20);
+export const RATE_LIMIT_PER_MIN = Number(process.env.RATE_LIMIT_PER_MIN || 30);
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
@@ -266,7 +268,7 @@ export function buildCorsHeaders(): Record<string, string> {
   const origin = process.env.CORS_ORIGIN?.trim() || "*";
   return {
     "Access-Control-Allow-Origin": origin,
-    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type",
   };

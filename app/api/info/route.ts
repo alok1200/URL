@@ -20,14 +20,19 @@ export async function GET(request: Request) {
     );
   }
 
-  const rawUrl = new URL(request.url).searchParams.get("url") || "";
+  const { searchParams } = new URL(request.url);
+  const rawUrl = searchParams.get("url") || "";
+  const playlistParam = searchParams.get("playlist");
+  const playlistOption =
+    playlistParam === "1" ? true : playlistParam === "0" ? false : undefined;
+
   const check = await validateSafeUrl(rawUrl);
   if (!check.valid || !check.url) {
     return NextResponse.json({ error: check.error || "Invalid link." }, { status: 400, headers: cors });
   }
 
   try {
-    const info = await fetchMediaInfo(check.url);
+    const info = await fetchMediaInfo(check.url, { playlist: playlistOption });
     return NextResponse.json(info, {
       status: 200,
       headers: { "Cache-Control": "no-store", ...cors },

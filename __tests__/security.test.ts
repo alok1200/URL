@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   acquireDownloadSlot,
@@ -8,9 +11,10 @@ import {
   validateQuality,
   validateUrlSyntax,
 } from "@/lib/security";
-import { mapYtdlpError } from "@/lib/media";
+import { classifyPlaylistUrl, mapYtdlpError } from "@/lib/media";
+import { createZipFromFiles } from "@/lib/zip";
 
-describe("security checklist", () => {
+describe("security & playlist checklist", () => {
   it("allows only http and https URLs and blocks localhost/private IPs and CLI flags", () => {
     expect(validateUrlSyntax("https://www.youtube.com/watch?v=dQw4w9WgXcQ").valid).toBe(true);
     expect(validateUrlSyntax("youtube.com/watch?v=Bx12SL3faVk").url).toBe(
@@ -79,6 +83,47 @@ describe("security checklist", () => {
     s2?.();
     s3?.();
     s4?.();
+  });
+
+  it("classifies standalone playlists vs watch URLs with playlist context", () => {
+    expect(classifyPlaylistUrl("https://www.youtube.com/playlist?list=PL12345")).toEqual({
+      isStandalonePlaylist: true,
+      hasPlaylistContext: true,
+    });
+    expect(
+      classifyPlaylistUrl("https://www.youtube.com/watch?v=Bx12SL3faVk&list=RDBx12SL3faVk"),
+    ).toEqual({
+      isStandalonePlaylist: false,
+      hasPlaylistContext: true,
+    });
+    expect(classifyPlaylistUrl("https://youtube.com/shorts/ZY0jIP7_-nU")).toEqual({
+      isStandalonePlaylist: false,
+      hasPlaylistContext: false,
+    });
+  });
+
+  it("streams multiple tracks into a valid ZIP archive", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "zip-test-"));
+    try {
+      const f1 = path.join(dir, "0001.mp3");
+      const f2 = path.join(dir, "0002.mp3");
+      const outZip = path.join(dir, "out.zip");
+      await fs.writeFile(f1, Buffer.from("track-one-audio-payload"));
+      await fs.writeFile(f2, Buffer.from("track-two-audio-payload"));
+
+      const size = await createZipFromFiles(
+        [
+          { diskPath: f1, archiveName: "0001 - First Song.mp3" },
+          { diskPath: f2, archiveName: "0002 - Second Song.mp3" },
+        ],
+        outZip,
+      );
+      expect(size).toBeGreaterThan(100);
+      const raw = await fs.readFile(outZip);
+      expect(raw.subarray(0, 4).toString("hex")).toBe("504b0304"); // PK\x03\x04
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("sanitizes filenames and maps yt-dlp errors clearly", () => {

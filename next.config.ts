@@ -16,6 +16,7 @@ export default function nextConfig(phase: string): NextConfig {
       ? {
           outputFileTracingIncludes: {
             "/api/download": ["./node_modules/ffmpeg-static/ffmpeg"],
+            "/api/playlist": ["./node_modules/ffmpeg-static/ffmpeg"],
             "/api/info": ["./node_modules/ffmpeg-static/ffmpeg"],
             "/api/health": ["./node_modules/ffmpeg-static/ffmpeg"],
           },

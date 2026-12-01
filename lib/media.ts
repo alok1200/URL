@@ -17,6 +17,13 @@ import {
   type DownloadMode,
 } from "./security";
 
+export interface PlaylistEntryInfo {
+  index: number;
+  id: string;
+  title: string;
+  duration: number | null;
+}
+
 export interface MediaInfo {
   title: string;
   thumbnail: string | null;
@@ -28,6 +35,10 @@ export interface MediaInfo {
   hasVideo: boolean;
   videoQualities: number[];
   audioBitrates: AudioBitrate[];
+  isPlaylist?: boolean;
+  canSwitchPlaylist?: boolean;
+  playlistCount?: number;
+  entries?: PlaylistEntryInfo[];
 }
 
 export interface PreparedDownload {
@@ -38,11 +49,13 @@ export interface PreparedDownload {
   cleanup: () => Promise<void>;
 }
 
-interface RuntimeBinaries {
+export interface RuntimeBinaries {
   ytdlpPath: string;
   ffmpegPath: string | null;
   extraPathDir?: string;
 }
+
+const STANDARD_PLAYLIST_QUALITIES = [2160, 1440, 1080, 720, 480, 360];
 
 const DIRECT_MEDIA_EXTS: Record<string, string> = {
   mp4: "video/mp4",
@@ -148,13 +161,7 @@ async function downloadExecutable(url: string, destPath: string): Promise<void> 
 let cachedRuntimeBins: RuntimeBinaries | null = null;
 let bootstrapPromise: Promise<RuntimeBinaries> | null = null;
 
-/**
- * Resolves yt-dlp and ffmpeg binaries.
- * - Locally & in Docker: uses installed system binaries immediately.
- * - On Linux serverless (e.g. Vercel): uses bundled `ffmpeg-static` and automatically
- *   downloads standalone `yt-dlp_linux` into `/tmp/linkdrop-bin` once per warm instance.
- */
-async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
+export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
   if (cachedRuntimeBins) return cachedRuntimeBins;
   if (bootstrapPromise) return bootstrapPromise;
 
@@ -242,7 +249,40 @@ function resolveCookiesArgs(): string[] {
   return [];
 }
 
-function buildPlaylistArgs(url: string): string[] {
+export function classifyPlaylistUrl(url: string): {
+  isStandalonePlaylist: boolean;
+  hasPlaylistContext: boolean;
+} {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const pathname = parsed.pathname.toLowerCase();
+    const hasList = Boolean(parsed.searchParams.get("list"));
+    const hasVideoId = Boolean(parsed.searchParams.get("v"));
+
+    if (
+      pathname.startsWith("/playlist") ||
+      (host.includes("soundcloud.com") && pathname.includes("/sets/")) ||
+      (host.includes("bandcamp.com") && pathname.includes("/album/")) ||
+      (host.includes("vimeo.com") && pathname.includes("/showcase/"))
+    ) {
+      return { isStandalonePlaylist: true, hasPlaylistContext: true };
+    }
+
+    if (hasList && !hasVideoId) {
+      return { isStandalonePlaylist: true, hasPlaylistContext: true };
+    }
+
+    if (hasList && hasVideoId) {
+      return { isStandalonePlaylist: false, hasPlaylistContext: true };
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return { isStandalonePlaylist: false, hasPlaylistContext: false };
+}
+
+function buildSingleItemScopeArgs(url: string): string[] {
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
@@ -256,14 +296,13 @@ function buildPlaylistArgs(url: string): string[] {
   return ["--playlist-items", "1"];
 }
 
-function buildCommonYtdlpArgs(url: string, bins: RuntimeBinaries, forceIpv4 = false): string[] {
+export function buildBaseYtdlpArgs(bins: RuntimeBinaries, forceIpv4 = false): string[] {
   const args: string[] = [
     "--no-warnings",
     "--socket-timeout",
-    "12",
+    "15",
     "--js-runtimes",
     `node:${process.execPath}`,
-    ...buildPlaylistArgs(url),
     ...resolveCookiesArgs(),
   ];
 
@@ -334,7 +373,7 @@ function shouldAttemptWebpageFallback(url: string, stderr: string): boolean {
   );
 }
 
-function isNonRetryableError(stderr: string): boolean {
+export function isNonRetryableError(stderr: string): boolean {
   const lower = stderr.toLowerCase();
   return (
     lower.includes("drm") ||
@@ -380,13 +419,24 @@ export function mapYtdlpError(stderr: string): string {
   return "Could not extract media from this link. Make sure the link is public and supported.";
 }
 
+/**
+ * Runs a binary with an INACTIVITY timeout that resets whenever stdout/stderr emits output,
+ * allowing arbitrarily long playlist downloads to run for hours without timing out.
+ */
 export function runBinary(
   binary: string,
   args: string[],
-  options: { timeoutMs: number; signal?: AbortSignal; extraPathDir?: string },
+  options: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    extraPathDir?: string;
+    captureStdout?: boolean;
+    onLine?: (line: string) => void;
+  },
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     options.signal?.throwIfAborted();
+    const captureStdout = options.captureStdout !== false;
     const child = spawn(binary, args, {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
@@ -395,23 +445,51 @@ export function runBinary(
 
     let stdout = "";
     let stderr = "";
+    let lineBuf = "";
     let timedOut = false;
+    let timer: ReturnType<typeof setTimeout>;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const resetInactivityTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGTERM");
+        setTimeout(() => child.kill("SIGKILL"), 3000).unref();
+      }, options.timeoutMs);
+    };
+
+    resetInactivityTimer();
+
+    const onAbort = () => {
       child.kill("SIGTERM");
-    }, options.timeoutMs);
-
-    const onAbort = () => child.kill("SIGTERM");
+      setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+    };
     options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const emitLines = (chunk: string) => {
+      if (!options.onLine) return;
+      lineBuf += chunk;
+      const parts = lineBuf.split(/\r\n|\n|\r/);
+      lineBuf = parts.pop() || "";
+      for (const line of parts) {
+        const trimmed = line.trim();
+        if (trimmed) options.onLine(trimmed);
+      }
+    };
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (d) => {
-      stdout += d;
+    child.stdout.on("data", (d: string) => {
+      resetInactivityTimer();
+      if (captureStdout) {
+        stdout += d;
+      }
+      emitLines(d);
     });
-    child.stderr.on("data", (d) => {
+    child.stderr.on("data", (d: string) => {
+      resetInactivityTimer();
       stderr = (stderr + d).slice(-16384);
+      emitLines(d);
     });
 
     child.on("error", (err) => {
@@ -423,8 +501,11 @@ export function runBinary(
     child.on("close", (code) => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
+      if (lineBuf.trim() && options.onLine) {
+        options.onLine(lineBuf.trim());
+      }
       if (timedOut) {
-        reject(new Error("Timed out while contacting the media source."));
+        reject(new Error("Timed out due to inactivity from the media source."));
         return;
       }
       if (options.signal?.aborted) {
@@ -592,34 +673,77 @@ async function fallbackWebpageInfo(url: string): Promise<MediaInfo> {
   };
 }
 
+interface YtdlpFlatEntry {
+  id?: string;
+  title?: string;
+  duration?: number;
+  thumbnail?: string;
+  thumbnails?: Array<{ url?: string }>;
+  width?: number;
+  height?: number;
+  formats?: Array<{ width?: number; height?: number; vcodec?: string }>;
+}
+
 interface YtdlpInfoJson {
+  _type?: string;
+  id?: string;
   title?: string;
   thumbnail?: string;
+  thumbnails?: Array<{ url?: string }>;
   duration?: number;
   extractor_key?: string;
   formats?: Array<{ width?: number; height?: number; vcodec?: string }>;
-  entries?: YtdlpInfoJson[];
+  entries?: Array<YtdlpFlatEntry | null>;
 }
 
-export async function fetchMediaInfo(url: string): Promise<MediaInfo> {
+function pickBestThumbnail(obj?: {
+  thumbnail?: string;
+  thumbnails?: Array<{ url?: string }>;
+  id?: string;
+}): string | null {
+  if (!obj) return null;
+  if (obj.thumbnail) return obj.thumbnail;
+  if (Array.isArray(obj.thumbnails)) {
+    for (let i = obj.thumbnails.length - 1; i >= 0; i -= 1) {
+      const u = obj.thumbnails[i]?.url;
+      if (u && /^https?:\/\//i.test(u)) return u;
+    }
+  }
+  if (obj.id && /^[A-Za-z0-9_-]{11}$/.test(obj.id)) {
+    return `https://i.ytimg.com/vi/${obj.id}/hqdefault.jpg`;
+  }
+  return null;
+}
+
+export async function fetchMediaInfo(
+  url: string,
+  options?: { playlist?: boolean },
+): Promise<MediaInfo> {
   if (getExtensionFromUrl(url)) {
     return fallbackWebpageInfo(url);
   }
+
+  const playlistClass = classifyPlaylistUrl(url);
+  const wantPlaylist =
+    options?.playlist === true ||
+    (options?.playlist !== false && playlistClass.isStandalonePlaylist);
 
   const bins = await resolveRuntimeBinaries();
 
   let lastErr: Error | null = null;
   let res: { stdout: string; stderr: string; code: number | null } | null = null;
 
-  // Attempt 1: default dual-stack; Attempt 2: force IPv4 if dual-stack timed out or failed transiently
   for (const forceIpv4 of [false, true]) {
     try {
+      const scopeArgs = wantPlaylist
+        ? ["--yes-playlist", "--flat-playlist", "--ignore-errors"]
+        : buildSingleItemScopeArgs(url);
       res = await runBinary(
         bins.ytdlpPath,
-        ["--dump-single-json", ...buildCommonYtdlpArgs(url, bins, forceIpv4), "--", url],
-        { timeoutMs: 25_000, extraPathDir: bins.extraPathDir },
+        ["--dump-single-json", ...buildBaseYtdlpArgs(bins, forceIpv4), ...scopeArgs, "--", url],
+        { timeoutMs: 45_000, extraPathDir: bins.extraPathDir },
       );
-      if (res.code === 0 && res.stdout.trim()) {
+      if (res.stdout.trim() && (res.code === 0 || wantPlaylist)) {
         break;
       }
       if (isNonRetryableError(res.stderr)) {
@@ -628,26 +752,62 @@ export async function fetchMediaInfo(url: string): Promise<MediaInfo> {
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
       res = null;
-      // Retry with --force-ipv4 on timeout; break immediately if binary is missing (ENOENT)
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         break;
       }
     }
   }
 
-  if (res && res.code === 0 && res.stdout.trim()) {
+  if (res && res.stdout.trim() && (res.code === 0 || wantPlaylist)) {
     const parsed = JSON.parse(res.stdout) as YtdlpInfoJson;
-    const entry =
-      Array.isArray(parsed.entries) && parsed.entries.length > 0 ? parsed.entries[0] : parsed;
+    const validEntries = Array.isArray(parsed.entries)
+      ? parsed.entries.filter((e): e is YtdlpFlatEntry => Boolean(e && (e.title || e.id)))
+      : [];
 
+    // Full Playlist Metadata Response (Unlimited Track Count)
+    if (wantPlaylist && (parsed._type === "playlist" || validEntries.length > 1 || playlistClass.isStandalonePlaylist)) {
+      if (validEntries.length === 0) {
+        throw new Error("This playlist is empty, private, or unavailable.");
+      }
+
+      const entries: PlaylistEntryInfo[] = validEntries.map((e, idx) => ({
+        index: idx + 1,
+        id: e.id || String(idx + 1),
+        title: e.title || `Track ${idx + 1}`,
+        duration: typeof e.duration === "number" ? e.duration : null,
+      }));
+
+      const totalDuration = entries.reduce(
+        (acc, item) => (item.duration && item.duration > 0 ? acc + item.duration : acc),
+        0,
+      );
+
+      const thumb = pickBestThumbnail(parsed) || pickBestThumbnail(validEntries[0]);
+
+      return {
+        title: parsed.title || "Playlist",
+        thumbnail: thumb,
+        duration: totalDuration > 0 ? totalDuration : null,
+        site: parsed.extractor_key || new URL(url).hostname.replace(/^www\./, ""),
+        kind: "media",
+        hasVideo: true,
+        videoQualities: STANDARD_PLAYLIST_QUALITIES,
+        audioBitrates: [...ALLOWED_AUDIO_BITRATES],
+        isPlaylist: true,
+        canSwitchPlaylist: !playlistClass.isStandalonePlaylist && playlistClass.hasPlaylistContext,
+        playlistCount: entries.length,
+        entries,
+      };
+    }
+
+    // Single Media Item Response
+    const entry = validEntries.length > 0 ? validEntries[0] : parsed;
     const qualitySet = new Set<number>();
     let hasVideo = false;
     if (Array.isArray(entry.formats)) {
       for (const f of entry.formats) {
         if (f.vcodec && f.vcodec !== "none") {
           hasVideo = true;
-          // Use short-edge dimension (min(width, height)) so vertical 9:16 Shorts/Reels/TikToks
-          // (e.g. 1080x1920) report standard 1080p / 720p / 480p qualities accurately.
           const dim =
             typeof f.width === "number" && typeof f.height === "number" && f.width > 0 && f.height > 0
               ? Math.min(f.width, f.height)
@@ -662,18 +822,20 @@ export async function fetchMediaInfo(url: string): Promise<MediaInfo> {
     const videoQualities = Array.from(qualitySet).sort((a, b) => b - a);
     return {
       title: entry.title || parsed.title || "Untitled Media",
-      thumbnail: entry.thumbnail || parsed.thumbnail || null,
+      thumbnail: pickBestThumbnail(entry) || pickBestThumbnail(parsed),
       duration:
         typeof entry.duration === "number"
           ? entry.duration
           : typeof parsed.duration === "number"
             ? parsed.duration
             : null,
-      site: entry.extractor_key || parsed.extractor_key || new URL(url).hostname.replace(/^www\./, ""),
+      site: parsed.extractor_key || new URL(url).hostname.replace(/^www\./, ""),
       kind: "media",
       hasVideo,
       videoQualities,
       audioBitrates: [...ALLOWED_AUDIO_BITRATES],
+      isPlaylist: false,
+      canSwitchPlaylist: playlistClass.hasPlaylistContext && !playlistClass.isStandalonePlaylist,
     };
   }
 
@@ -692,6 +854,44 @@ export async function fetchMediaInfo(url: string): Promise<MediaInfo> {
   }
 
   throw new Error(mapYtdlpError(stderr));
+}
+
+export function buildFormatSelectionArgs(mode: "video" | "audio", height?: number, audioBitrate?: AudioBitrate): string[] {
+  if (mode === "audio") {
+    const bitrate = audioBitrate || "320";
+    return [
+      "-f",
+      "bestaudio/best",
+      "-S",
+      "abr,asr",
+      "-x",
+      "--audio-format",
+      "mp3",
+      "--audio-quality",
+      `${bitrate}K`,
+      "--convert-thumbnails",
+      "jpg",
+      "--embed-thumbnail",
+      "--add-metadata",
+    ];
+  }
+
+  const sortOrder = height
+    ? height <= 1080
+      ? `res:${height},vcodec:h264,fps,br,acodec:m4a,ext:mp4:m4a`
+      : `res:${height},fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a`
+    : "res,fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a";
+
+  return [
+    "-f",
+    "bestvideo+bestaudio/best",
+    "-S",
+    sortOrder,
+    "--merge-output-format",
+    "mp4",
+    "--postprocessor-args",
+    "Merger+ffmpeg:-c:a aac -b:a 320k -movflags +faststart",
+  ];
 }
 
 async function downloadDirectToTemp(
@@ -774,56 +974,17 @@ export async function prepareMediaDownload(params: {
     const bins = await resolveRuntimeBinaries();
     const outTemplate = path.join(tempDir, "output.%(ext)s");
 
-    const buildModeArgs = (forceIpv4: boolean): string[] => {
-      const args: string[] = [
-        ...buildCommonYtdlpArgs(params.url, bins, forceIpv4),
-        ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
-        ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
-        "-o",
-        outTemplate,
-      ];
-
-      if (params.mode === "audio") {
-        const bitrate = params.audioBitrate || "320";
-        args.push(
-          "-f",
-          "bestaudio/best",
-          "-S",
-          "abr,asr",
-          "-x",
-          "--audio-format",
-          "mp3",
-          "--audio-quality",
-          `${bitrate}K`,
-          "--convert-thumbnails",
-          "jpg",
-          "--embed-thumbnail",
-          "--add-metadata",
-        );
-      } else {
-        // yt-dlp's native `res:<N>` sort key uses min(width, height), cleanly capping both
-        // landscape (1920x1080) and vertical 9:16 Shorts/Reels (1080x1920) at Np.
-        const h = params.height;
-        const sortOrder = h
-          ? h <= 1080
-            ? `res:${h},vcodec:h264,fps,br,acodec:m4a,ext:mp4:m4a`
-            : `res:${h},fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a`
-          : "res,fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a";
-        args.push(
-          "-f",
-          "bestvideo+bestaudio/best",
-          "-S",
-          sortOrder,
-          "--merge-output-format",
-          "mp4",
-          "--postprocessor-args",
-          "Merger+ffmpeg:-c:a aac -b:a 320k -movflags +faststart",
-        );
-      }
-
-      args.push("--", params.url);
-      return args;
-    };
+    const buildModeArgs = (forceIpv4: boolean): string[] => [
+      ...buildBaseYtdlpArgs(bins, forceIpv4),
+      ...buildSingleItemScopeArgs(params.url),
+      ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
+      ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
+      "-o",
+      outTemplate,
+      ...buildFormatSelectionArgs(params.mode === "audio" ? "audio" : "video", params.height, params.audioBitrate),
+      "--",
+      params.url,
+    ];
 
     let run: { stdout: string; stderr: string; code: number | null } | null = null;
     let lastErr: Error | null = null;
@@ -834,6 +995,7 @@ export async function prepareMediaDownload(params: {
           timeoutMs: DOWNLOAD_TIMEOUT_MS,
           signal: params.signal,
           extraPathDir: bins.extraPathDir,
+          captureStdout: false,
         });
         if (run.code === 0 || isNonRetryableError(run.stderr)) {
           break;
