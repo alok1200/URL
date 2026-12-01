@@ -261,3 +261,13 @@ export async function verifyCaptchaToken(token?: string | null): Promise<boolean
     return false;
   }
 }
+
+export function buildCorsHeaders(): Record<string, string> {
+  const origin = process.env.CORS_ORIGIN?.trim() || "*";
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type",
+  };
+}

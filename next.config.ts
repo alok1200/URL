@@ -15,7 +15,9 @@ export default function nextConfig(phase: string): NextConfig {
     ...(process.env.VERCEL
       ? {
           outputFileTracingIncludes: {
-            "/api/{download,health,info}": ["./node_modules/ffmpeg-static/ffmpeg"],
+            "/api/download": ["./node_modules/ffmpeg-static/ffmpeg"],
+            "/api/info": ["./node_modules/ffmpeg-static/ffmpeg"],
+            "/api/health": ["./node_modules/ffmpeg-static/ffmpeg"],
           },
         }
       : {}),

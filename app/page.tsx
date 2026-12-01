@@ -84,6 +84,12 @@ const SUPPORTED_SOURCES = [
   "Direct MP4 & JPG",
 ];
 
+const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
+
+function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
+
 function parseJsonSafe(rawText: string): Record<string, unknown> | null {
   if (!rawText) return null;
   try {
@@ -114,7 +120,7 @@ export default function HomePage() {
 
   useEffect(() => {
     let active = true;
-    fetch("/api/health")
+    fetch(apiUrl("/api/health"))
       .then((r) => r.json())
       .then((d: { status?: string }) => {
         if (active) setEngineReady(d?.status === "ok");
@@ -175,7 +181,7 @@ export default function HomePage() {
     setSelectedAudioBitrate("320");
 
     try {
-      const res = await fetch(`/api/info?url=${encodeURIComponent(trimmed)}`);
+      const res = await fetch(apiUrl(`/api/info?url=${encodeURIComponent(trimmed)}`));
       const rawText = await res.text();
       const data = parseJsonSafe(rawText);
 
@@ -184,6 +190,11 @@ export default function HomePage() {
         if (apiError === "API endpoint not found.") {
           throw new Error(
             "Another backend service is occupying this port. Open LinkDrop on http://localhost:3005 instead.",
+          );
+        }
+        if (res.status === 504) {
+          throw new Error(
+            "The serverless host timed out. Host the Docker backend on Railway, Render, or a VPS and set NEXT_PUBLIC_API_BASE_URL.",
           );
         }
         throw new Error(apiError || `Could not fetch media info (HTTP ${res.status}).`);
@@ -224,10 +235,20 @@ export default function HomePage() {
         title: info.title,
       });
 
-      const res = await fetch(`/api/download?${params.toString()}`, {
+      const res = await fetch(apiUrl(`/api/download?${params.toString()}`), {
         signal: controller.signal,
       });
       if (!res.ok) {
+        if (res.status === 413) {
+          throw new Error(
+            "File exceeds this serverless host's 4.5 MB response limit. Deploy with Docker (Railway / Render / VPS) for large HD videos.",
+          );
+        }
+        if (res.status === 504) {
+          throw new Error(
+            "Download timed out on serverless host. Deploy with Docker (Railway / Render / VPS) for full-length downloads.",
+          );
+        }
         const rawErr = await res.text();
         const body = parseJsonSafe(rawErr);
         const apiError = typeof body?.error === "string" ? body.error : "";

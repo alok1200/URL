@@ -881,7 +881,13 @@ export async function prepareMediaDownload(params: {
   }
 }
 
-export async function checkBinaries(): Promise<{ ytdlp: boolean; ffmpeg: boolean }> {
+export async function checkBinaries(): Promise<{
+  ytdlp: boolean;
+  ffmpeg: boolean;
+  cookiesConfigured: boolean;
+  proxyConfigured: boolean;
+  serverless: boolean;
+}> {
   const bins = await resolveRuntimeBinaries();
   const [yt, ff] = await Promise.all([
     canExecute(bins.ytdlpPath, "--version", bins.extraPathDir),
@@ -889,5 +895,11 @@ export async function checkBinaries(): Promise<{ ytdlp: boolean; ffmpeg: boolean
       ? canExecute(bins.ffmpegPath, "-version", bins.extraPathDir)
       : canExecute("ffmpeg", "-version", bins.extraPathDir),
   ]);
-  return { ytdlp: yt, ffmpeg: ff };
+  return {
+    ytdlp: yt,
+    ffmpeg: ff,
+    cookiesConfigured: resolveCookiesArgs().length > 0,
+    proxyConfigured: Boolean(process.env.PROXY_URL?.trim()),
+    serverless: Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME),
+  };
 }

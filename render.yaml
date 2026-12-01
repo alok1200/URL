@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: linkdrop
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MAX_FILESIZE_MB
+        value: "500"
+      - key: MAX_DURATION_MIN
+        value: "180"
+      - key: RATE_LIMIT_PER_MIN
+        value: "20"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "3"
