@@ -2,14 +2,15 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "LinkDrop — Universal Video & Audio Downloader",
+  title: "LinkDrop — Max Quality Video & Audio Downloader",
   description:
-    "Paste any supported video or audio link to download MP4 video in your chosen quality or high-quality MP3 audio.",
+    "Download videos up to 8K/4K MP4, extract studio-grade 320 kbps MP3 audio, or save images and direct media files instantly.",
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
+  themeColor: "#09090b",
 };
 
 export default function RootLayout({
@@ -19,7 +20,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="dark" suppressHydrationWarning>
-      <body className="min-h-screen bg-zinc-50 text-zinc-900 antialiased transition-colors duration-200 dark:bg-zinc-950 dark:text-zinc-100">
+      <body className="min-h-screen bg-[#07070a] text-zinc-100 selection:bg-indigo-500/30 selection:text-indigo-100">
         {children}
       </body>
     </html>

@@ -1,922 +1,965 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
-  DownloadCloud,
-  History,
-  Moon,
-  RotateCcw,
+  AlertCircle,
+  ArrowDownToLine,
+  Check,
+  CheckCircle2,
+  ClipboardPaste,
+  Clock,
+  Disc3,
+  Download,
+  Film,
+  Globe,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  Loader2,
+  Music,
   ShieldCheck,
-  Sun,
-  Trash2,
+  Sparkles,
+  Tv,
+  X,
+  Zap,
 } from "lucide-react";
-import { LinkInput } from "@/components/LinkInput";
-import {
-  ResultCard,
-  ResultCardSkeleton,
-  type DownloadTriggerOptions,
-  type MediaInfoResponse,
-  type PlaylistEntryResponse,
-  type ReadyFileState,
-} from "@/components/ResultCard";
-import { type ClientProgressState } from "@/components/ProgressBar";
-import { type AudioBitrateOption } from "@/components/QualitySelect";
-import { Toast, type ToastMessage } from "@/components/Toast";
 
-// Minimal File System Access API types for Chromium desktop folder downloads
-interface FileSystemFileHandleLike {
-  createWritable(): Promise<FileSystemWritableFileStream>;
+interface MediaInfoResponse {
+  title: string;
+  thumbnail: string | null;
+  duration: number | null;
+  site: string;
+  kind: "media" | "direct";
+  directUrl?: string;
+  directExtension?: string;
+  hasVideo: boolean;
+  videoQualities: number[];
+  audioBitrates: Array<"320" | "256" | "192" | "128">;
 }
 
-interface FileSystemDirectoryHandleLike {
-  name: string;
-  getDirectoryHandle(
-    name: string,
-    options?: { create?: boolean },
-  ): Promise<FileSystemDirectoryHandleLike>;
-  getFileHandle(
-    name: string,
-    options?: { create?: boolean },
-  ): Promise<FileSystemFileHandleLike>;
+function formatDuration(sec: number | null): string | null {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return null;
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+    : `${m}:${String(s).padStart(2, "0")}`;
 }
 
-type DirectoryPickerWindow = Window & {
-  showDirectoryPicker?: (options?: {
-    mode?: "read" | "readwrite";
-  }) => Promise<FileSystemDirectoryHandleLike>;
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function resolutionMeta(h: number): { label: string; tag: string } {
+  if (h >= 4320) return { label: `${h}p`, tag: "8K UHD" };
+  if (h >= 2160) return { label: `${h}p`, tag: "4K UHD" };
+  if (h >= 1440) return { label: `${h}p`, tag: "2K QHD" };
+  if (h >= 1080) return { label: `${h}p`, tag: "Full HD" };
+  if (h >= 720) return { label: `${h}p`, tag: "HD" };
+  if (h >= 480) return { label: `${h}p`, tag: "SD" };
+  return { label: `${h}p`, tag: "Light" };
+}
+
+const AUDIO_TIER_META: Record<
+  "320" | "256" | "192" | "128",
+  { title: string; subtitle: string; badge?: string }
+> = {
+  "320": { title: "320 kbps", subtitle: "Studio Master MP3", badge: "MAX" },
+  "256": { title: "256 kbps", subtitle: "High Fidelity MP3" },
+  "192": { title: "192 kbps", subtitle: "Balanced Stereo" },
+  "128": { title: "128 kbps", subtitle: "Compact Size" },
 };
 
-interface HistoryEntry {
-  url: string;
-  title: string;
-  site: string;
-  type: "video" | "audio";
-  timestamp: number;
-}
+const SUPPORTED_SOURCES = [
+  "YouTube 4K / 8K",
+  "Instagram Reels",
+  "TikTok",
+  "X / Twitter",
+  "Google Images",
+  "Direct MP4 & JPG",
+];
 
-const HISTORY_KEY = "linkdrop_download_history_v1";
-const THEME_KEY = "linkdrop_theme_v1";
-const MAX_HISTORY = 8;
-const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").replace(/\/$/, "");
-
-async function readApiError(response: Response, defaultMessage: string): Promise<string> {
+function parseJsonSafe(rawText: string): Record<string, unknown> | null {
+  if (!rawText) return null;
   try {
-    const body = await response.json();
-    if (typeof body?.error === "string" && body.error.trim()) return body.error;
+    const parsed: unknown = JSON.parse(rawText);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
-    // Hosting gateways can send a plain-text or HTML error page.
-  }
-  return defaultMessage;
-}
-
-function sanitizeFolderOrFilePart(raw: string, fallback: string): string {
-  const cleaned = raw
-    .normalize("NFC")
-    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, " ")
-    .replace(/\s+/g, " ")
-    .replace(/^[\s.]+|[\s.]+$/g, "")
-    .slice(0, 90)
-    .replace(/[\s.]+$/g, "");
-  return cleaned || fallback;
-}
-
-function detectIosDevice(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent || "";
-  if (/iPhone|iPad|iPod/i.test(ua)) return true;
-  // iPadOS 13+ sends Macintosh UA with touch points
-  return /Macintosh/i.test(ua) && navigator.maxTouchPoints > 1;
-}
-
-function detectCanFileShare(): boolean {
-  if (typeof navigator === "undefined" || typeof File === "undefined") return false;
-  return typeof navigator.share === "function" && typeof navigator.canShare === "function";
-}
-
-function makeJobId(): string {
-  return typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID()
-    : `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function triggerBrowserAnchorDownload(downloadUrl: string, filename?: string): void {
-  const anchor = document.createElement("a");
-  anchor.href = downloadUrl;
-  if (filename) {
-    anchor.download = filename;
-  }
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-}
-
-async function streamUrlToFileHandle(
-  downloadUrl: string,
-  fileHandle: FileSystemFileHandleLike,
-  signal: AbortSignal,
-): Promise<void> {
-  const res = await fetch(downloadUrl, { signal });
-  if (!res.ok || !res.body) {
-    throw new Error("Failed to read prepared media stream");
-  }
-
-  try {
-    const writable = await fileHandle.createWritable();
-    await res.body.pipeTo(writable, { signal });
-  } catch (err) {
-    await res.body.cancel().catch(() => {});
-    throw err;
+    return null;
   }
 }
 
 export default function HomePage() {
+  const [mode, setMode] = useState<"video" | "audio">("video");
   const [url, setUrl] = useState("");
-  const [checkedUrl, setCheckedUrl] = useState("");
+  const [fetchedUrl, setFetchedUrl] = useState("");
   const [info, setInfo] = useState<MediaInfoResponse | null>(null);
-  const [selectedQuality, setSelectedQuality] = useState("best");
-  const [selectedAudioBitrate, setSelectedAudioBitrate] =
-    useState<AudioBitrateOption>("320");
-  const [isChecking, setIsChecking] = useState(false);
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [activeDownloadType, setActiveDownloadType] = useState<"video" | "audio" | null>(
+  const [selectedVideoQuality, setSelectedVideoQuality] = useState("best");
+  const [selectedAudioBitrate, setSelectedAudioBitrate] = useState<"320" | "256" | "192" | "128">("320");
+  const [loading, setLoading] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [pasted, setPasted] = useState(false);
+  const [engineReady, setEngineReady] = useState<boolean | null>(null);
+  const [error, setError] = useState("");
+  const [readyFile, setReadyFile] = useState<{ blobUrl: string; filename: string; size: number } | null>(
     null,
   );
-  const [progress, setProgress] = useState<ClientProgressState | null>(null);
-  const [toast, setToast] = useState<ToastMessage | null>(null);
-  const [history, setHistory] = useState<HistoryEntry[]>([]);
-  const [isDark, setIsDark] = useState(true);
-  const [readyFile, setReadyFile] = useState<ReadyFileState | null>(null);
-  const [canShareFiles, setCanShareFiles] = useState(false);
-  const [isSharingToPhotos, setIsSharingToPhotos] = useState(false);
 
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const queueAbortRef = useRef<AbortController | null>(null);
-  const readyBlobUrlRef = useRef<string | null>(null);
-  const savePlaylistItemRef = useRef<(() => void) | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    setCanShareFiles(detectCanFileShare());
-    try {
-      const savedTheme = localStorage.getItem(THEME_KEY);
-      if (savedTheme === "light") {
-        setIsDark(false);
-        document.documentElement.classList.remove("dark");
-      } else {
-        setIsDark(true);
-        document.documentElement.classList.add("dark");
-      }
-
-      const rawHistory = localStorage.getItem(HISTORY_KEY);
-      if (rawHistory) {
-        const parsed = JSON.parse(rawHistory) as HistoryEntry[];
-        if (Array.isArray(parsed)) {
-          setHistory(parsed.slice(0, MAX_HISTORY));
-        }
-      }
-    } catch {
-      // Ignore storage errors
-    }
+    let active = true;
+    fetch("/api/health")
+      .then((r) => r.json())
+      .then((d: { status?: string }) => {
+        if (active) setEngineReady(d?.status === "ok");
+      })
+      .catch(() => {
+        if (active) setEngineReady(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
     return () => {
-      eventSourceRef.current?.close();
-      queueAbortRef.current?.abort();
-      if (readyBlobUrlRef.current) URL.revokeObjectURL(readyBlobUrlRef.current);
+      if (readyFile?.blobUrl) {
+        URL.revokeObjectURL(readyFile.blobUrl);
+      }
     };
-  }, []);
+  }, [readyFile]);
 
-  const showToast = useCallback((type: "error" | "success", text: string) => {
-    setToast({ id: String(Date.now()), type, text });
-  }, []);
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add("dark");
-    } else {
-      document.documentElement.classList.remove("dark");
+  function clearReadyFile() {
+    if (readyFile?.blobUrl) {
+      URL.revokeObjectURL(readyFile.blobUrl);
     }
+    setReadyFile(null);
+  }
+
+  async function handlePaste() {
     try {
-      localStorage.setItem(THEME_KEY, nextDark ? "dark" : "light");
-    } catch {
-      // Ignore
-    }
-  };
-
-  const pushHistory = useCallback((entry: HistoryEntry) => {
-    setHistory((prev) => {
-      const filtered = prev.filter(
-        (item) => !(item.url === entry.url && item.type === entry.type),
-      );
-      const updated = [entry, ...filtered].slice(0, MAX_HISTORY);
-      try {
-        localStorage.setItem(HISTORY_KEY, JSON.stringify(updated));
-      } catch {
-        // Ignore
+      const clip = await navigator.clipboard.readText();
+      if (clip.trim()) {
+        setUrl(clip.trim());
+        setError("");
+        setPasted(true);
+        setTimeout(() => setPasted(false), 1600);
       }
-      return updated;
-    });
-  }, []);
+    } catch {
+      // Clipboard read requires browser permission
+    }
+  }
 
-  const clearHistory = () => {
-    setHistory([]);
+  function handleCancelDownload() {
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+    setDownloading(false);
+  }
+
+  async function handleFetch(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = url.trim();
+    if (!trimmed) return;
+
+    setLoading(true);
+    setError("");
+    setInfo(null);
+    clearReadyFile();
+    setSelectedVideoQuality("best");
+    setSelectedAudioBitrate("320");
+
     try {
-      localStorage.removeItem(HISTORY_KEY);
-    } catch {
-      // Ignore
-    }
-  };
+      const res = await fetch(`/api/info?url=${encodeURIComponent(trimmed)}`);
+      const rawText = await res.text();
+      const data = parseJsonSafe(rawText);
 
-  const checkLink = useCallback(
-    async (targetUrl?: string) => {
-      const linkToCheck = (targetUrl ?? url).trim();
-      if (!linkToCheck) return;
-
-      setIsChecking(true);
-      if (readyBlobUrlRef.current) {
-        URL.revokeObjectURL(readyBlobUrlRef.current);
-        readyBlobUrlRef.current = null;
-      }
-      setInfo(null);
-      setReadyFile(null);
-      setToast(null);
-      setSelectedQuality("best");
-
-      try {
-        const res = await fetch(
-          `${API_BASE}/api/info?url=${encodeURIComponent(linkToCheck)}`,
-        );
-        if (!res.ok) {
-          const message = res.status === 504
-            ? "The server took too long to check this link. Try again in a moment."
-            : "Could not load details for that link.";
-          showToast("error", await readApiError(res, message));
-          return;
+      if (!res.ok) {
+        const apiError = typeof data?.error === "string" ? data.error : "";
+        if (apiError === "API endpoint not found.") {
+          throw new Error(
+            "Another backend service is occupying this port. Open LinkDrop on http://localhost:3005 instead.",
+          );
         }
-
-        setInfo((await res.json()) as MediaInfoResponse);
-        setCheckedUrl(linkToCheck);
-      } catch {
-        showToast(
-          "error",
-          "Network error while checking this link. Please make sure the server is running.",
-        );
-      } finally {
-        setIsChecking(false);
+        throw new Error(apiError || `Could not fetch media info (HTTP ${res.status}).`);
       }
-    },
-    [url, showToast],
-  );
 
-  const cancelActiveQueue = useCallback(() => {
-    queueAbortRef.current?.abort();
-    eventSourceRef.current?.close();
-    eventSourceRef.current = null;
-  }, []);
+      if (!data || (data.kind !== "media" && data.kind !== "direct")) {
+        throw new Error("Received an unexpected response from the server.");
+      }
 
-  /**
-   * Downloads a single media item on the server while streaming SSE progress,
-   * returning `{ downloadUrl, filename }`.
-   */
-  const prepareSingleItem = async (params: {
-    targetUrl: string;
-    type: "video" | "audio";
-    title: string;
-    playlist?: boolean;
-    playlistItems?: number[];
-    queueMeta?: {
-      currentItem: number;
-      totalItems: number;
-      currentTitle: string;
-      targetFolderName?: string;
-    };
-    signal: AbortSignal;
-  }): Promise<{
-    downloadUrl: string;
-    filename: string;
-    blob?: Blob;
-    revokeAfter?: boolean;
-  }> => {
-    const jobId = makeJobId();
-    const iosDevice = detectIosDevice();
-    const defaultFilename = `${sanitizeFolderOrFilePart(params.title, "download")}.${
-      params.type === "audio" ? "mp3" : "mp4"
-    }`;
+      const parsedInfo = data as unknown as MediaInfoResponse;
+      setInfo(parsedInfo);
+      setFetchedUrl(trimmed);
+      if (parsedInfo.kind === "media" && !parsedInfo.hasVideo) {
+        setMode("audio");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not fetch media info.");
+    } finally {
+      setLoading(false);
+    }
+  }
 
-    setProgress({
-      stage: "fetching",
-      percent: 0,
-      speed: null,
-      eta: null,
-      currentItem: params.queueMeta?.currentItem,
-      totalItems: params.queueMeta?.totalItems,
-      currentTitle: params.queueMeta?.currentTitle,
-      targetFolderName: params.queueMeta?.targetFolderName,
-    });
+  async function handleDownload(targetMode: "video" | "audio" | "direct", quality: string) {
+    if (!info || downloading) return;
+    setDownloading(true);
+    setError("");
+    clearReadyFile();
 
-    // A serverless backend needs to prepare and stream the file in one invocation.
-    if (info?.serverless) {
-      const qs = new URLSearchParams({
-        url: params.targetUrl,
-        type: params.type,
-        title: params.title,
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+
+    try {
+      const targetUrl = targetMode === "direct" && info.directUrl ? info.directUrl : fetchedUrl;
+      const params = new URLSearchParams({
+        url: targetUrl,
+        mode: targetMode,
+        quality,
+        title: info.title,
       });
-      if (params.targetUrl !== checkedUrl) qs.set("referer", checkedUrl);
-      if (iosDevice) {
-        qs.set("preferH264", "1");
-      }
-      if (params.playlist) {
-        qs.set("playlist", "1");
-      }
-      if (params.playlistItems && params.playlistItems.length > 0) {
-        qs.set("playlistItems", params.playlistItems.join(","));
-      }
-      if (params.type === "video" && selectedQuality !== "best") {
-        qs.set("height", selectedQuality);
-      }
-      if (params.type === "audio") {
-        qs.set("audioBitrate", selectedAudioBitrate);
-      }
 
-      setProgress((prev) =>
-        prev ? { ...prev, stage: "downloading", percent: 0 } : null,
-      );
-
-      const res = await fetch(`${API_BASE}/api/download?${qs.toString()}`, {
-        signal: params.signal,
+      const res = await fetch(`/api/download?${params.toString()}`, {
+        signal: controller.signal,
       });
       if (!res.ok) {
-        throw new Error(await readApiError(
-          res,
-          res.status === 504 ? "The hosted download timed out. Try a lower quality or try again later." : "Download failed.",
-        ));
+        const rawErr = await res.text();
+        const body = parseJsonSafe(rawErr);
+        const apiError = typeof body?.error === "string" ? body.error : "";
+        throw new Error(apiError || `Download failed (HTTP ${res.status}).`);
       }
 
       const blob = await res.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      return {
-        downloadUrl: objectUrl,
-        filename: defaultFilename,
-        blob,
-        revokeAfter: true,
-      };
-    }
+      const disposition = res.headers.get("content-disposition") || "";
+      const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const asciiMatch = disposition.match(/filename="([^"]+)"/i);
+      const ext =
+        targetMode === "audio" ? "mp3" : targetMode === "direct" ? info.directExtension || "bin" : "mp4";
+      const filename = utf8Match?.[1]
+        ? decodeURIComponent(utf8Match[1])
+        : asciiMatch?.[1] || `download.${ext}`;
 
-    eventSourceRef.current?.close();
-    const es = new EventSource(
-      `${API_BASE}/api/progress?id=${encodeURIComponent(jobId)}`,
-    );
-    eventSourceRef.current = es;
+      const blobUrl = URL.createObjectURL(blob);
+      setReadyFile({ blobUrl, filename, size: blob.size });
 
-    es.onmessage = (event) => {
-      if (eventSourceRef.current !== es) return;
-      try {
-        const payload = JSON.parse(event.data) as ClientProgressState;
-        setProgress({
-          stage: payload.stage,
-          percent: payload.percent ?? 0,
-          speed: payload.speed ?? null,
-          eta: payload.eta ?? null,
-          currentItem: params.queueMeta?.currentItem ?? payload.currentItem,
-          totalItems: params.queueMeta?.totalItems ?? payload.totalItems,
-          currentTitle: params.queueMeta?.currentTitle,
-          targetFolderName: params.queueMeta?.targetFolderName,
-        });
-      } catch {
-        // Ignore malformed SSE chunks
-      }
-    };
-
-    try {
-      const response = await fetch(`${API_BASE}/api/download`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: params.signal,
-        body: JSON.stringify({
-          url: params.targetUrl,
-          referer: params.targetUrl !== checkedUrl ? checkedUrl : undefined,
-          type: params.type,
-          id: jobId,
-          title: params.title,
-          preferH264: iosDevice,
-          playlist: params.playlist ?? false,
-          playlistItems: params.playlistItems,
-          height:
-            params.type === "video" && selectedQuality !== "best"
-              ? selectedQuality
-              : undefined,
-          audioBitrate: params.type === "audio" ? selectedAudioBitrate : undefined,
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(await readApiError(
-          response,
-          response.status === 504 ? "The download timed out. Try a lower quality or try again later." : "Download failed.",
-        ));
-      }
-
-      const data = (await response.json()) as {
-        downloadUrl?: string;
-        filename?: string;
-      };
-      if (!data.downloadUrl) throw new Error("The server did not return a download link.");
-
-      const fullDownloadUrl = data.downloadUrl.startsWith("http")
-        ? data.downloadUrl
-        : `${API_BASE}${data.downloadUrl}`;
-
-      return {
-        downloadUrl: fullDownloadUrl,
-        filename: data.filename || defaultFilename,
-      };
-    } finally {
-      es.close();
-      if (eventSourceRef.current === es) {
-        eventSourceRef.current = null;
-      }
-    }
-  };
-
-  /**
-   * Downloads a playlist (even 200+ items) one-by-one:
-   * - On Desktop (Chromium): asks the user to choose a folder once, creates a
-   *   playlist subfolder, and streams each MP4/MP3 directly into that folder.
-   * - On Mobile / Safari / Firefox: downloads each MP4/MP3 one-by-one as normal
-   *   media files so videos appear in Gallery and MP3s (with embedded cover art)
-   *   appear in Music / Songs apps.
-   */
-  const runSequentialPlaylistDownload = async (
-    type: "video" | "audio",
-    entriesToDownload: PlaylistEntryResponse[],
-    playlistTitle: string,
-  ) => {
-    if (!info || !checkedUrl || entriesToDownload.length === 0) return;
-
-    const abortController = new AbortController();
-    queueAbortRef.current = abortController;
-    setIsDownloading(true);
-    setActiveDownloadType(type);
-
-    const pickerWin = window as DirectoryPickerWindow;
-    let targetDirHandle: FileSystemDirectoryHandleLike | null = null;
-    let folderDisplayName: string | undefined;
-
-    // On Desktop Chromium browsers, prompt for folder BEFORE starting async work
-    if (typeof pickerWin.showDirectoryPicker === "function") {
-      try {
-        const rootDir = await pickerWin.showDirectoryPicker({ mode: "readwrite" });
-        const safeSubfolder = sanitizeFolderOrFilePart(playlistTitle, "Playlist Downloads");
-        targetDirHandle = await rootDir.getDirectoryHandle(safeSubfolder, {
-          create: true,
-        });
-        folderDisplayName = `${rootDir.name}/${safeSubfolder}`;
-      } catch (err) {
-        // User cancelled the native folder picker dialog — abort cleanly
-        if (err instanceof DOMException && err.name === "AbortError") {
-          queueAbortRef.current = null;
-          setIsDownloading(false);
-          setActiveDownloadType(null);
-          return;
-        }
-        // Fallback to normal one-by-one browser downloads if folder access isn't permitted
-        targetDirHandle = null;
-      }
-    }
-
-    const total = entriesToDownload.length;
-    const padWidth = Math.max(2, String(total).length);
-    let succeeded = 0;
-    let failed = 0;
-
-    try {
-      for (let i = 0; i < total; i += 1) {
-        if (abortController.signal.aborted) break;
-
-        const entry = entriesToDownload[i];
-        const prefix = String(i + 1).padStart(padWidth, "0");
-        const cleanItemTitle = `${prefix} - ${sanitizeFolderOrFilePart(entry.title, `Track ${i + 1}`)}`;
-
-        try {
-          // Use direct item URL when available for fast extraction; otherwise use playlist index
-          const hasDirectUrl = Boolean(entry.url && /^https?:\/\//i.test(entry.url));
-          const prepared = await prepareSingleItem({
-            targetUrl: hasDirectUrl ? entry.url! : checkedUrl,
-            type,
-            title: cleanItemTitle,
-            playlist: !hasDirectUrl,
-            playlistItems: hasDirectUrl ? undefined : [entry.index],
-            queueMeta: {
-              currentItem: i + 1,
-              totalItems: total,
-              currentTitle: entry.title,
-              targetFolderName: folderDisplayName,
-            },
-            signal: abortController.signal,
-          });
-
-          setProgress((prev) =>
-            prev
-              ? { ...prev, stage: "ready", percent: 100 }
-              : null,
-          );
-
-          try {
-            if (targetDirHandle) {
-              const fileHandle = await targetDirHandle.getFileHandle(prepared.filename, { create: true });
-              await streamUrlToFileHandle(prepared.downloadUrl, fileHandle, abortController.signal);
-            } else {
-              // Each Save link uses a fresh user gesture in browsers without folder access.
-              const signal = abortController.signal;
-              signal.throwIfAborted();
-              setReadyFile({ ...prepared, type });
-              await new Promise<void>((resolve, reject) => {
-                const onAbort = () => reject(signal.reason);
-                signal.addEventListener("abort", onAbort, { once: true });
-                savePlaylistItemRef.current = () => {
-                  signal.removeEventListener("abort", onAbort);
-                  resolve();
-                };
-              });
-            }
-          } finally {
-            savePlaylistItemRef.current = null;
-            setReadyFile(null);
-            if (prepared.revokeAfter) {
-              setTimeout(() => URL.revokeObjectURL(prepared.downloadUrl), 15_000);
-            }
-          }
-
-          succeeded += 1;
-        } catch (itemErr) {
-          if (abortController.signal.aborted) break;
-          failed += 1;
-          // If it's a single-item queue, surface the exact error; otherwise skip & continue
-          if (total === 1) {
-            showToast(
-              "error",
-              itemErr instanceof Error ? itemErr.message : "Download failed.",
-            );
-            return;
-          }
-        }
-      }
-
-      if (succeeded > 0) {
-        pushHistory({
-          url: checkedUrl,
-          title: playlistTitle,
-          site: info.site,
-          type,
-          timestamp: Date.now(),
-        });
-      }
-
-      if (abortController.signal.aborted) {
-        showToast(
-          "success",
-          `Stopped queue — ${succeeded} of ${total} item${total === 1 ? "" : "s"} saved.`,
-        );
-      } else if (succeeded > 0) {
-        const where = folderDisplayName
-          ? ` into folder "${folderDisplayName}"`
-          : "";
-        const skipNote = failed > 0 ? ` (${failed} unavailable skipped)` : "";
-        showToast(
-          "success",
-          `Downloaded ${succeeded} of ${total} ${type === "audio" ? "song" : "video"}${succeeded === 1 ? "" : "s"}${where}${skipNote}.`,
-        );
-      } else {
-        showToast("error", "Could not download the selected playlist items.");
-      }
-    } finally {
-      queueAbortRef.current = null;
-      eventSourceRef.current?.close();
-      eventSourceRef.current = null;
-      setIsDownloading(false);
-      setActiveDownloadType(null);
-      setProgress(null);
-    }
-  };
-
-  const handleShareToPhotos = async () => {
-    if (!readyFile || isSharingToPhotos) return;
-    const onSaved = savePlaylistItemRef.current;
-    setIsSharingToPhotos(true);
-    try {
-      let blob = readyFile.blob;
-      if (!blob) {
-        const res = await fetch(readyFile.downloadUrl);
-        if (!res.ok) throw new Error("Download link expired. Please download again.");
-        blob = await res.blob();
-        setReadyFile((current) => current === readyFile ? { ...current, blob } : current);
-        if (navigator.userActivation?.isActive === false) {
-          showToast("success", "File is ready to share. Tap Share again.");
-          return;
-        }
-      }
-      const mimeType = readyFile.type === "audio" ? "audio/mpeg" : "video/mp4";
-      const file = new File([blob], readyFile.filename, { type: mimeType });
-      if (navigator.canShare && navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: readyFile.filename,
-        });
-      } else {
-        triggerBrowserAnchorDownload(readyFile.downloadUrl, readyFile.filename);
-      }
-      if (onSaved === savePlaylistItemRef.current) onSaved?.();
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        // User dismissed iOS share sheet
         return;
       }
-      showToast(
-        "error",
-        err instanceof Error ? err.message : "Could not open Share Sheet. Tap Save File instead.",
-      );
+      setError(err instanceof Error ? err.message : "Download failed.");
     } finally {
-      setIsSharingToPhotos(false);
+      downloadAbortRef.current = null;
+      setDownloading(false);
     }
-  };
+  }
 
-  const handleDownload = async (options: DownloadTriggerOptions) => {
-    if (!info || !checkedUrl || isDownloading || queueAbortRef.current) return;
-
-    if (readyBlobUrlRef.current) {
-      URL.revokeObjectURL(readyBlobUrlRef.current);
-      readyBlobUrlRef.current = null;
-    }
-    setReadyFile(null);
-
-    if (options.playlist && options.selectedEntries && options.selectedEntries.length > 0) {
-      await runSequentialPlaylistDownload(
-        options.type,
-        options.selectedEntries,
-        options.playlistTitle || info.playlistTitle || info.title,
-      );
-      return;
-    }
-
-    const abortController = new AbortController();
-    queueAbortRef.current = abortController;
-    setIsDownloading(true);
-    setActiveDownloadType(options.type);
-
-    try {
-      const prepared = await prepareSingleItem({
-        targetUrl: checkedUrl,
-        type: options.type,
-        title: info.title,
-        signal: abortController.signal,
-      });
-
-      setProgress({
-        stage: "ready",
-        percent: 100,
-        speed: null,
-        eta: null,
-      });
-
-      if (prepared.revokeAfter) {
-        readyBlobUrlRef.current = prepared.downloadUrl;
-      }
-
-      setReadyFile({
-        downloadUrl: prepared.downloadUrl,
-        filename: prepared.filename,
-        type: options.type,
-        blob: prepared.blob,
-      });
-
-      // On non-iOS browsers (Desktop & Android), auto-trigger the download immediately.
-      // On iOS Safari, async programmatic clicks after >5s are ignored or open inline video,
-      // so the user taps the prominent "Save File" or "Save to iPhone Photos" button with a fresh gesture.
-      if (!detectIosDevice()) {
-        triggerBrowserAnchorDownload(prepared.downloadUrl, prepared.filename);
-      }
-
-      pushHistory({
-        url: checkedUrl,
-        title: info.title,
-        site: info.site,
-        type: options.type,
-        timestamp: Date.now(),
-      });
-
-      showToast(
-        "success",
-        detectIosDevice()
-          ? "Your download is ready. Tap Save File below."
-          : `Downloading: ${prepared.filename}`,
-      );
-    } catch (err) {
-      if (!abortController.signal.aborted) {
-        showToast(
-          "error",
-          err instanceof Error ? err.message : "Download failed. Please try again.",
-        );
-      }
-    } finally {
-      queueAbortRef.current = null;
-      eventSourceRef.current?.close();
-      eventSourceRef.current = null;
-      setIsDownloading(false);
-      setActiveDownloadType(null);
-      setProgress(null);
-    }
-  };
+  const isVideo = mode === "video";
+  const maxHeight = info?.videoQualities?.[0];
+  const durationText = info ? formatDuration(info.duration) : null;
 
   return (
-    <div className="relative flex min-h-screen flex-col overflow-x-hidden">
-      {/* Ambient gradient backdrop */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
-      >
-        <div className="absolute -top-40 left-1/2 h-[520px] w-[780px] -translate-x-1/2 rounded-full bg-gradient-to-tr from-indigo-500/20 via-violet-500/15 to-cyan-400/15 blur-3xl dark:from-indigo-600/20 dark:via-violet-600/15 dark:to-cyan-500/10" />
-        <div className="absolute bottom-0 right-0 h-[360px] w-[420px] rounded-full bg-fuchsia-500/10 blur-3xl dark:bg-fuchsia-600/10" />
+    <div className="relative flex min-h-screen flex-col overflow-x-clip bg-[#07070a] text-zinc-100">
+      {/* Ambient Mode-Reactive Spotlights & Grid */}
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div
+          className={` -top-48 left-1/2 absolute h-[520px] w-[920px] -translate-x-1/2 rounded-full blur-[135px] transition-colors duration-700 ${
+            isVideo
+              ? "bg-gradient-to-tr from-indigo-600/25 via-violet-600/15 to-sky-500/10"
+              : "bg-gradient-to-tr from-emerald-600/25 via-teal-500/15 to-cyan-500/10"
+          }`}
+        />
+        <div className="bg-studio-grid absolute inset-0" />
       </div>
 
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-zinc-200/70 bg-white/70 backdrop-blur-xl dark:border-white/10 dark:bg-zinc-950/70">
+      {/* Top Glass Navigation Bar */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#07070a]/75 backdrop-blur-xl">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-3.5 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-md shadow-indigo-500/25">
-              <DownloadCloud className="h-5 w-5" aria-hidden="true" />
+          <div className="flex items-center gap-3">
+            <div
+              className={`flex h-9 w-9 items-center justify-center rounded-xl shadow-lg transition-colors duration-500 ${
+                isVideo
+                  ? "bg-gradient-to-br from-indigo-500 to-violet-600 shadow-indigo-500/25"
+                  : "bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/25"
+              }`}
+            >
+              <ArrowDownToLine className="h-4.5 w-4.5 text-white" strokeWidth={2.4} aria-hidden="true" />
             </div>
-            <div>
-              <span className="block text-base font-bold leading-none tracking-tight sm:text-lg">
-                LinkDrop
-              </span>
-              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                Media Saver
+            <div className="flex items-center gap-2.5">
+              <span className="text-base font-bold tracking-tight text-white sm:text-lg">LinkDrop</span>
+              <span className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400 sm:inline-flex">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    engineReady === false
+                      ? "bg-amber-400"
+                      : engineReady === true
+                        ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+                        : "bg-zinc-500"
+                  }`}
+                />
+                {engineReady === false ? "Degraded" : "Studio Engine"}
               </span>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-sm transition hover:bg-zinc-100 dark:border-white/10 dark:bg-white/5 dark:text-zinc-300 dark:hover:bg-white/10"
+          <Link
+            href="/terms"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
           >
-            {isDark ? (
-              <>
-                <Sun className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                <span>Light</span>
-              </>
-            ) : (
-              <>
-                <Moon className="h-3.5 w-3.5 text-indigo-500" aria-hidden="true" />
-                <span>Dark</span>
-              </>
-            )}
-          </button>
+            <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+            <span>Terms &amp; Copyright</span>
+          </Link>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-4 py-10 sm:px-6 sm:py-16">
-        <div className="mb-8 text-center sm:mb-10">
-          <div className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-indigo-500/25 bg-indigo-500/10 px-3 py-1 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            Unlimited Length · Full Playlists · Gallery &amp; Music Ready
-          </div>
-          <h1 className="bg-gradient-to-b from-zinc-900 to-zinc-600 bg-clip-text text-3xl font-extrabold tracking-tight text-transparent sm:text-5xl dark:from-white dark:to-zinc-400">
-            Universal Video &amp; Audio Downloader
-          </h1>
-          <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-zinc-600 sm:text-base dark:text-zinc-400">
-            Paste any link or playlist to save{" "}
-            <span className="font-semibold text-zinc-800 dark:text-zinc-200">
-              Gallery-ready MP4 videos
-            </span>{" "}
-            or{" "}
-            <span className="font-semibold text-zinc-800 dark:text-zinc-200">
-              MP3 songs with cover art
+      <main className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 pt-10 pb-16 sm:px-6 sm:pt-14">
+        {/* Hero Header */}
+        <div className="mx-auto max-w-2xl text-center">
+          <div
+            className={`mb-4 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-semibold tracking-wide transition-colors duration-500 ${
+              isVideo
+                ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-300"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              {isVideo ? "Dedicated Video Studio • Up to 8K MP4" : "Dedicated Audio Studio • 320 kbps MP3"}
             </span>
-            —one by one into a folder on desktop or straight to your phone.
+          </div>
+
+          <h1 className="text-3xl font-extrabold tracking-tight text-white sm:text-5xl sm:leading-[1.12]">
+            {isVideo ? (
+              <>
+                Save Any Video in{" "}
+                <span className="bg-gradient-to-r from-indigo-300 via-violet-300 to-sky-300 bg-clip-text text-transparent">
+                  Maximum Quality
+                </span>
+              </>
+            ) : (
+              <>
+                Extract Pure{" "}
+                <span className="bg-gradient-to-r from-emerald-300 via-teal-200 to-cyan-300 bg-clip-text text-transparent">
+                  Studio MP3 Audio
+                </span>
+              </>
+            )}
+          </h1>
+
+          <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
+            {isVideo
+              ? "Paste a link from YouTube, Instagram, X, Google Images, or any direct file to merge highest-bitrate MP4 video with 320k AAC sound."
+              : "Convert music videos, podcasts, reels, and streams directly into crystal-clear 320 kbps MP3 with embedded cover art."}
           </p>
         </div>
 
-        <LinkInput
-          url={url}
-          onChange={setUrl}
-          onSubmit={() => void checkLink()}
-          onPasteError={(msg) => showToast("error", msg)}
-          isChecking={isChecking}
-          disabled={isDownloading}
-        />
+        {/* Dedicated Separate Video / Audio Mode Switcher */}
+        <div
+          role="tablist"
+          aria-label="Download mode"
+          className="mx-auto mt-7 grid w-full max-w-lg grid-cols-2 gap-2 rounded-2xl border border-white/10 bg-zinc-900/80 p-1.5 shadow-2xl shadow-black/50 backdrop-blur-md"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isVideo}
+            disabled={downloading}
+            onClick={() => {
+              setMode("video");
+              setSelectedVideoQuality("best");
+              clearReadyFile();
+            }}
+            className={`group flex items-center gap-3 rounded-xl px-4 py-3 text-left transition-all duration-200 ${
+              isVideo
+                ? "bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-lg shadow-indigo-600/25 ring-1 ring-white/20"
+                : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
+            }`}
+          >
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
+                isVideo ? "bg-white/15 text-white" : "bg-white/[0.05] text-zinc-400 group-hover:text-white"
+              }`}
+            >
+              <Film className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-bold leading-tight">Video (MP4)</div>
+              <div
+                className={`truncate text-[11px] ${isVideo ? "text-indigo-100/85" : "text-zinc-500"}`}
+              >
+                8K / 4K / 1080p HD
+              </div>
+            </div>
+          </button>
 
-        <div className="mt-8 w-full">
-          {isChecking && <ResultCardSkeleton />}
-
-          {!isChecking && info && (
-            <ResultCard
-              info={info}
-              selectedQuality={selectedQuality}
-              onQualityChange={setSelectedQuality}
-              selectedAudioBitrate={selectedAudioBitrate}
-              onAudioBitrateChange={setSelectedAudioBitrate}
-              onDownload={(opts) => void handleDownload(opts)}
-              onCancelQueue={cancelActiveQueue}
-              isDownloading={isDownloading}
-              activeDownloadType={activeDownloadType}
-              progress={progress}
-              readyFile={readyFile}
-              onSaveFile={() => {
-                const onSaved = savePlaylistItemRef.current;
-                if (onSaved) {
-                  // Give the browser time to start the anchor download before changing items.
-                  setTimeout(() => {
-                    if (savePlaylistItemRef.current === onSaved) onSaved();
-                  }, 0);
-                }
-              }}
-              onShareToPhotos={
-                canShareFiles ? () => void handleShareToPhotos() : undefined
-              }
-              isSharingToPhotos={isSharingToPhotos}
-            />
-          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isVideo}
+            disabled={downloading}
+            onClick={() => {
+              setMode("audio");
+              setSelectedAudioBitrate("320");
+              clearReadyFile();
+            }}
+            className={`group flex items-center gap-3 rounded-xl px-4 py-3 text-left transition-all duration-200 ${
+              !isVideo
+                ? "bg-gradient-to-br from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-600/25 ring-1 ring-white/20"
+                : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
+            }`}
+          >
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
+                !isVideo
+                  ? "bg-white/15 text-white"
+                  : "bg-white/[0.05] text-zinc-400 group-hover:text-white"
+              }`}
+            >
+              <Music className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-bold leading-tight">Audio (MP3)</div>
+              <div
+                className={`truncate text-[11px] ${!isVideo ? "text-emerald-100/85" : "text-zinc-500"}`}
+              >
+                320 kbps + Cover Art
+              </div>
+            </div>
+          </button>
         </div>
 
-        {/* Recent Downloads (localStorage) */}
-        {history.length > 0 && (
-          <section
-            aria-label="Recent downloads"
-            className="mt-12 w-full rounded-2xl border border-zinc-200/80 bg-white/70 p-4 shadow-sm backdrop-blur-xl sm:p-5 dark:border-white/10 dark:bg-zinc-900/60"
+        {/* Command-Bar URL Input Dock */}
+        <div className="mx-auto mt-6 w-full max-w-2xl">
+          <form
+            onSubmit={handleFetch}
+            className={`relative overflow-hidden rounded-2xl border bg-zinc-900/90 p-2 shadow-2xl shadow-black/60 backdrop-blur-xl transition-all duration-300 ${
+              isVideo
+                ? "border-white/12 focus-within:border-indigo-500/60 focus-within:ring-4 focus-within:ring-indigo-500/15"
+                : "border-white/12 focus-within:border-emerald-500/60 focus-within:ring-4 focus-within:ring-emerald-500/15"
+            }`}
           >
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                <History className="h-4 w-4" aria-hidden="true" />
-                Recent Downloads
-              </h2>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <div className="relative flex flex-1 items-center">
+                <Link2
+                  className={`ml-3.5 h-4.5 w-4.5 shrink-0 transition-colors ${
+                    isVideo ? "text-indigo-400" : "text-emerald-400"
+                  }`}
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder={
+                    isVideo
+                      ? "Paste YouTube, Instagram reel, Google image, or direct link..."
+                      : "Paste video, song, or reel link to extract 320 kbps MP3..."
+                  }
+                  disabled={loading || downloading}
+                  className="w-full bg-transparent py-3 pl-3 pr-24 text-sm text-white placeholder-zinc-500 focus:outline-none disabled:opacity-60 sm:text-[15px]"
+                />
+
+                <div className="absolute right-2 flex items-center gap-1">
+                  {url ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUrl("");
+                        setError("");
+                      }}
+                      disabled={loading || downloading}
+                      aria-label="Clear link"
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/15 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Clear</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handlePaste()}
+                      disabled={loading || downloading}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/10 hover:text-white"
+                    >
+                      {pasted ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                          <span className="text-emerald-300">Pasted</span>
+                        </>
+                      ) : (
+                        <>
+                          <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Paste</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <button
-                type="button"
-                onClick={clearHistory}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-zinc-500 transition hover:bg-red-500/10 hover:text-red-500 dark:text-zinc-400"
+                type="submit"
+                disabled={loading || downloading || !url.trim()}
+                className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl px-6 py-3 text-sm font-bold text-white shadow-lg transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-45 sm:py-3.5 ${
+                  isVideo
+                    ? "bg-gradient-to-r from-indigo-600 to-violet-600 shadow-indigo-600/25 hover:from-indigo-500 hover:to-violet-500"
+                    : "bg-gradient-to-r from-emerald-600 to-teal-600 shadow-emerald-600/25 hover:from-emerald-500 hover:to-teal-500"
+                }`}
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Clear
+                {loading ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Inspecting…</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>Fetch Media</span>
+                  </>
+                )}
               </button>
             </div>
-            <ul className="divide-y divide-zinc-200/80 dark:divide-white/10">
-              {history.map((item) => (
-                <li
-                  key={`${item.url}-${item.type}-${item.timestamp}`}
-                  className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium text-zinc-800 dark:text-zinc-200">
-                      {item.title}
-                    </p>
-                    <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                      <span>{item.site}</span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                          item.type === "audio"
-                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                            : "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
-                        }`}
-                      >
-                        {item.type === "audio" ? "MP3" : "MP4"}
+
+            {/* Indeterminate Bottom Shimmer Bar while Fetching */}
+            {loading && (
+              <div className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-white/5">
+                <div
+                  className={`animate-indeterminate h-full w-1/3 rounded-full ${
+                    isVideo ? "bg-indigo-400" : "bg-emerald-400"
+                  }`}
+                />
+              </div>
+            )}
+          </form>
+
+          {/* Supported Source Pills */}
+          <div className="mt-3.5 flex flex-wrap items-center justify-center gap-1.5">
+            {SUPPORTED_SOURCES.map((source) => (
+              <span
+                key={source}
+                className="rounded-full border border-white/[0.06] bg-white/[0.025] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400"
+              >
+                {source}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Error Alert Banner */}
+        {error && (
+          <div
+            role="alert"
+            className="animate-fade-slide-up mx-auto mt-6 flex w-full max-w-2xl items-start gap-3 rounded-2xl border border-red-500/30 bg-red-500/10 px-4 py-3.5 text-sm text-red-200 shadow-lg"
+          >
+            <AlertCircle className="mt-0.5 h-4.5 w-4.5 shrink-0 text-red-400" aria-hidden="true" />
+            <div className="flex-1 leading-relaxed">{error}</div>
+            <button
+              type="button"
+              onClick={() => setError("")}
+              aria-label="Dismiss error"
+              className="rounded-lg p-1 text-red-300/70 transition hover:bg-red-500/20 hover:text-red-200"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {/* Media Result Studio Card */}
+        {info && (
+          <section className="animate-fade-slide-up mx-auto mt-8 w-full max-w-2xl overflow-hidden rounded-3xl border border-white/12 bg-zinc-900/90 shadow-2xl shadow-black/70 backdrop-blur-xl">
+            {/* Media Preview Header */}
+            <div className="flex flex-col gap-5 p-5 sm:flex-row sm:p-6">
+              <div className="group relative aspect-video w-full shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-zinc-950 sm:w-64">
+                {info.thumbnail ? (
+                  <img
+                    src={info.thumbnail}
+                    alt={info.title}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-900 to-zinc-950 text-zinc-600">
+                    {info.kind === "direct" ? (
+                      <ImageIcon className="h-11 w-11" aria-hidden="true" />
+                    ) : isVideo ? (
+                      <Film className="h-11 w-11" aria-hidden="true" />
+                    ) : (
+                      <Disc3 className="h-11 w-11" aria-hidden="true" />
+                    )}
+                  </div>
+                )}
+
+                {durationText && (
+                  <span className="absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-lg bg-black/80 px-2 py-0.5 text-xs font-semibold text-zinc-100 tabular-nums backdrop-blur-md">
+                    <Clock className="h-3 w-3 text-zinc-400" aria-hidden="true" />
+                    {durationText}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex min-w-0 flex-1 flex-col justify-between gap-3">
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.07] px-2.5 py-0.5 text-xs font-semibold text-white">
+                      <Globe className="h-3 w-3 text-zinc-400" aria-hidden="true" />
+                      {info.site}
+                    </span>
+
+                    {info.kind === "direct" ? (
+                      <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 text-xs font-semibold text-sky-300 uppercase">
+                        Direct {info.directExtension || "File"}
                       </span>
+                    ) : maxHeight ? (
+                      <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2.5 py-0.5 text-xs font-semibold text-indigo-300">
+                        Up to {resolutionMeta(maxHeight).label} ({resolutionMeta(maxHeight).tag})
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <h2 className="line-clamp-3 text-base font-bold leading-snug text-white sm:text-lg">
+                    {info.title}
+                  </h2>
+                </div>
+
+                {info.kind === "media" && (
+                  <div className="flex items-center gap-2 text-xs text-zinc-400">
+                    <span className="inline-flex items-center gap-1">
+                      <Zap className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                      {isVideo
+                        ? "FFmpeg MP4 stream merge + 320k AAC"
+                        : "FFmpeg LAME 320k MP3 + ID3 metadata"}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Quality Selection & Action Studio */}
+            <div className="border-t border-white/[0.08] bg-zinc-950/55 p-5 sm:p-6">
+              {info.kind === "direct" ? (
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownload("direct", "best")}
+                  className="inline-flex w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-55"
+                >
+                  {downloading ? (
+                    <>
+                      <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+                      <span>Preparing original file…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-4.5 w-4.5" aria-hidden="true" />
+                      <span>
+                        Download Original File ({(info.directExtension || "file").toUpperCase()})
+                      </span>
+                    </>
+                  )}
+                </button>
+              ) : isVideo ? (
+                /* Dedicated Video Quality Studio */
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
+                      <Tv className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                      Select Video Resolution (MP4)
+                    </span>
+                    <span className="text-xs font-medium text-indigo-300">
+                      {maxHeight ? `Max detected: ${maxHeight}p` : "Auto Best Stream"}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                    {/* Max Quality Featured Card */}
+                    <button
+                      type="button"
+                      disabled={downloading}
+                      onClick={() => setSelectedVideoQuality("best")}
+                      className={`relative flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
+                        selectedVideoQuality === "best"
+                          ? "border-indigo-400 bg-indigo-500/15 shadow-md shadow-indigo-500/10 ring-1 ring-indigo-400/50"
+                          : "border-white/10 bg-zinc-900/80 hover:border-white/25 hover:bg-zinc-900"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-white">
+                          <Sparkles className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                          Max Quality
+                        </span>
+                        <span className="rounded-md bg-indigo-500/25 px-1.5 py-0.5 text-[10px] font-bold text-indigo-200">
+                          {maxHeight ? `${maxHeight}p` : "BEST"}
+                        </span>
+                      </div>
+                      <span className="mt-1.5 text-[11px] text-zinc-400">
+                        Highest video + 320k AAC
+                      </span>
+                    </button>
+
+                    {info.videoQualities.map((h) => {
+                      const active = selectedVideoQuality === String(h);
+                      const meta = resolutionMeta(h);
+                      return (
+                        <button
+                          key={h}
+                          type="button"
+                          disabled={downloading}
+                          onClick={() => setSelectedVideoQuality(String(h))}
+                          className={`relative flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
+                            active
+                              ? "border-indigo-400 bg-indigo-500/15 shadow-md shadow-indigo-500/10 ring-1 ring-indigo-400/50"
+                              : "border-white/10 bg-zinc-900/80 hover:border-white/25 hover:bg-zinc-900"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-bold text-white tabular-nums">{meta.label}</span>
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                                active
+                                  ? "bg-indigo-500/25 text-indigo-200"
+                                  : "bg-white/[0.06] text-zinc-400"
+                              }`}
+                            >
+                              {meta.tag}
+                            </span>
+                          </div>
+                          <span className="mt-1.5 text-[11px] text-zinc-400">MP4 • H.264 / HDR</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-col gap-2.5 pt-1 sm:flex-row">
+                    <button
+                      type="button"
+                      disabled={downloading}
+                      onClick={() => void handleDownload("video", selectedVideoQuality)}
+                      className="inline-flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60"
+                    >
+                      {downloading ? (
+                        <>
+                          <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+                          <span>Downloading &amp; merging MP4 stream…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-4.5 w-4.5" aria-hidden="true" />
+                          <span>
+                            Download Video (
+                            {selectedVideoQuality === "best"
+                              ? maxHeight
+                                ? `Max ${maxHeight}p MP4`
+                                : "Max Quality MP4"
+                              : `${selectedVideoQuality}p MP4`}
+                            )
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    {downloading && (
+                      <button
+                        type="button"
+                        onClick={handleCancelDownload}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-zinc-900 px-4 py-3.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-200"
+                      >
+                        <X className="h-4 w-4" aria-hidden="true" />
+                        <span>Cancel</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                /* Dedicated Audio Quality Studio */
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-zinc-300 uppercase">
+                      <Disc3 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                      Select Audio Bitrate (MP3)
+                    </span>
+                    <span className="text-xs font-medium text-emerald-300">
+                      Cover Art &amp; ID3 Included
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {(["320", "256", "192", "128"] as const).map((bitrate) => {
+                      const active = selectedAudioBitrate === bitrate;
+                      const tier = AUDIO_TIER_META[bitrate];
+                      return (
+                        <button
+                          key={bitrate}
+                          type="button"
+                          disabled={downloading}
+                          onClick={() => setSelectedAudioBitrate(bitrate)}
+                          className={`flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
+                            active
+                              ? "border-emerald-400 bg-emerald-500/15 shadow-md shadow-emerald-500/10 ring-1 ring-emerald-400/50"
+                              : "border-white/10 bg-zinc-900/80 hover:border-white/25 hover:bg-zinc-900"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-bold text-white tabular-nums">{tier.title}</span>
+                            {tier.badge && (
+                              <span className="rounded-md bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                                {tier.badge}
+                              </span>
+                            )}
+                          </div>
+                          <span className="mt-1.5 text-[11px] text-zinc-400">{tier.subtitle}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-col gap-2.5 pt-1 sm:flex-row">
+                    <button
+                      type="button"
+                      disabled={downloading}
+                      onClick={() => void handleDownload("audio", selectedAudioBitrate)}
+                      className="inline-flex flex-1 items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 px-6 py-4 text-sm font-bold text-white shadow-lg shadow-emerald-600/25 transition hover:from-emerald-500 hover:to-teal-500 disabled:opacity-60"
+                    >
+                      {downloading ? (
+                        <>
+                          <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+                          <span>Extracting {selectedAudioBitrate} kbps studio MP3…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Music className="h-4.5 w-4.5" aria-hidden="true" />
+                          <span>Download Audio ({selectedAudioBitrate} kbps MP3)</span>
+                        </>
+                      )}
+                    </button>
+
+                    {downloading && (
+                      <button
+                        type="button"
+                        onClick={handleCancelDownload}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-zinc-900 px-4 py-3.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-200"
+                      >
+                        <X className="h-4 w-4" aria-hidden="true" />
+                        <span>Cancel</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Active Download Progress Bar */}
+              {downloading && (
+                <div className="mt-4 space-y-1.5">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
+                    <div
+                      className={`animate-indeterminate h-full w-1/3 rounded-full ${
+                        isVideo ? "bg-indigo-400" : "bg-emerald-400"
+                      }`}
+                    />
+                  </div>
+                  <p className="text-center text-[11px] text-zinc-400">
+                    Preparing file on server — temporary copy will be deleted immediately after transfer.
+                  </p>
+                </div>
+              )}
+
+              {/* Completed Download / Save File Again Card */}
+              {readyFile && (
+                <div className="animate-fade-slide-up mt-4 flex flex-col items-center justify-between gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3.5 text-xs text-emerald-100 sm:flex-row">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <CheckCircle2
+                      className="h-4.5 w-4.5 shrink-0 text-emerald-400"
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-white">{readyFile.filename}</p>
+                      {readyFile.size > 0 && (
+                        <p className="text-[11px] text-emerald-300/80 tabular-nums">
+                          {formatBytes(readyFile.size)} • Ready to save
+                        </p>
+                      )}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={isChecking || isDownloading}
-                    onClick={() => {
-                      setUrl(item.url);
-                      void checkLink(item.url);
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:border-indigo-400 hover:text-indigo-600 disabled:opacity-50 dark:border-white/10 dark:bg-white/5 dark:text-zinc-300 dark:hover:border-indigo-400/50 dark:hover:text-indigo-300"
+                  <a
+                    href={readyFile.blobUrl}
+                    download={readyFile.filename}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 font-bold text-white shadow transition hover:bg-emerald-500"
                   >
-                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                    Re-download
-                  </button>
-                </li>
-              ))}
-            </ul>
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Save Again</span>
+                  </a>
+                </div>
+              )}
+            </div>
           </section>
         )}
+
+        {/* Studio Capabilities Bento Section */}
+        <section className="mx-auto mt-14 grid w-full max-w-4xl gap-4 sm:grid-cols-3">
+          <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
+            <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-400">
+              <Layers className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <h3 className="text-sm font-bold text-white">Separate Video &amp; Audio Pipelines</h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              Dedicated MP4 merging up to 8K/4K with 320k AAC sound, or pure 320 kbps MP3 extraction
+              with cover art.
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
+            <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+              <Globe className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <h3 className="text-sm font-bold text-white">1,000+ Sites &amp; Direct Media</h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              Supports major video platforms, social reels, Google Images links, OpenGraph pages, and
+              direct file URLs.
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 backdrop-blur-sm transition hover:border-white/15 hover:bg-zinc-900/70">
+            <div className="mb-3.5 inline-flex h-9 w-9 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/10 text-sky-400">
+              <ShieldCheck className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <h3 className="text-sm font-bold text-white">SSRF-Protected &amp; Auto-Cleaned</h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              Strict URL validation, rate limiting, and instant deletion of temporary server files as
+              soon as your download completes.
+            </p>
+          </div>
+        </section>
       </main>
 
-      {/* Footer with legal disclaimer */}
-      <footer className="border-t border-zinc-200/70 py-6 text-center text-xs text-zinc-500 dark:border-white/10 dark:text-zinc-400">
-        <div className="mx-auto max-w-3xl px-4">
+      {/* Footer */}
+      <footer className="relative z-10 border-t border-white/[0.07] bg-zinc-950/60 py-6 text-center text-xs text-zinc-500 backdrop-blur-md">
+        <div className="mx-auto flex max-w-4xl flex-col items-center justify-between gap-2 px-4 sm:flex-row sm:px-6">
           <p>
-            Disclaimer: You are responsible for downloading only content you own,
-            have permission to save, or may legally download for personal use.
-            DRM-protected content is not supported.
+            Only download content you own or have permission to save. DRM-protected streams are not
+            supported.
           </p>
+          <Link
+            href="/terms"
+            className="font-semibold text-zinc-300 transition hover:text-white hover:underline"
+          >
+            Terms, Privacy &amp; DMCA Policy
+          </Link>
         </div>
       </footer>
-
-      <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>
   );
 }

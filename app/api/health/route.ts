@@ -1,22 +1,19 @@
 import { NextResponse } from "next/server";
-import { checkHealth } from "@/lib/ytdlp";
-import { startBackgroundSweep } from "@/lib/cleanup";
+import { checkBinaries } from "@/lib/media";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 30;
 
 export async function GET() {
-  startBackgroundSweep();
-  const health = await checkHealth();
-
+  const bins = await checkBinaries();
+  const ok = bins.ytdlp && bins.ffmpeg;
   return NextResponse.json(
     {
-      status: health.ok ? "ok" : "degraded",
-      ytdlp: health.ytdlp,
-      ffmpeg: health.ffmpeg,
+      status: ok ? "ok" : "degraded",
+      ytdlp: bins.ytdlp,
+      ffmpeg: bins.ffmpeg,
       timestamp: new Date().toISOString(),
     },
-    { status: health.ok ? 200 : 503 },
+    { status: ok ? 200 : 503 },
   );
 }
