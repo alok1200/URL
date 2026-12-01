@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -22,6 +22,7 @@ import {
   ListVideo,
   Loader2,
   Music,
+  Server,
   ShieldCheck,
   Sparkles,
   Tv,
@@ -64,6 +65,15 @@ interface PlaylistJobProgress {
   filename: string;
   size: number;
   error?: string;
+}
+
+interface HealthResponse {
+  status?: string;
+  ytdlp?: boolean;
+  ffmpeg?: boolean;
+  cookiesConfigured?: boolean;
+  proxyConfigured?: boolean;
+  serverless?: boolean;
 }
 
 function formatDuration(sec: number | null): string | null {
@@ -115,11 +125,8 @@ const SUPPORTED_SOURCES = [
   "Google Images",
 ];
 
-const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
-
-function apiUrl(path: string): string {
-  return `${API_BASE}${path}`;
-}
+const ENV_API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
+const STORAGE_API_KEY = "linkdrop_custom_api_base";
 
 function parseJsonSafe(rawText: string): Record<string, unknown> | null {
   if (!rawText) return null;
@@ -142,7 +149,14 @@ export default function HomePage() {
   const [downloading, setDownloading] = useState(false);
   const [pasted, setPasted] = useState(false);
   const [showTracks, setShowTracks] = useState(true);
+  const [showEngineModal, setShowEngineModal] = useState(false);
+
+  const [apiBase, setApiBase] = useState<string>(ENV_API_BASE);
+  const [engineInput, setEngineInput] = useState<string>(ENV_API_BASE);
+  const [engineLabel, setEngineLabel] = useState<string>("Studio Engine");
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
+  const [isServerlessBackend, setIsServerlessBackend] = useState(false);
+
   const [error, setError] = useState("");
   const [playlistProgress, setPlaylistProgress] = useState<PlaylistJobProgress | null>(null);
   const [readyFile, setReadyFile] = useState<{
@@ -156,20 +170,78 @@ export default function HomePage() {
   const activePlaylistJobRef = useRef<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const buildApiUrl = useCallback(
+    (path: string, baseOverride?: string) => {
+      const base = (baseOverride !== undefined ? baseOverride : apiBase).replace(/\/+$/, "");
+      return `${base}${path}`;
+    },
+    [apiBase],
+  );
+
+  const probeBackend = useCallback(async (candidateBase: string): Promise<HealthResponse | null> => {
+    try {
+      const target = `${candidateBase.replace(/\/+$/, "")}/api/health`;
+      const res = await fetch(target, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return null;
+      return (await res.json()) as HealthResponse;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
-    fetch(apiUrl("/api/health"))
-      .then((r) => r.json())
-      .then((d: { status?: string }) => {
-        if (active) setEngineReady(d?.status === "ok");
-      })
-      .catch(() => {
-        if (active) setEngineReady(false);
-      });
+
+    async function initEngine() {
+      const saved =
+        typeof window !== "undefined" ? (localStorage.getItem(STORAGE_API_KEY) || "").trim() : "";
+      const preferred = saved || ENV_API_BASE;
+
+      if (preferred) {
+        const health = await probeBackend(preferred);
+        if (!active) return;
+        if (health?.status === "ok") {
+          setApiBase(preferred);
+          setEngineInput(preferred);
+          setEngineReady(true);
+          setIsServerlessBackend(Boolean(health.serverless));
+          setEngineLabel(
+            preferred.includes("localhost") ? "Local Engine" : "Remote Docker Engine",
+          );
+          return;
+        }
+      }
+
+      // Check same-origin backend
+      const originHealth = await probeBackend("");
+      if (!active) return;
+
+      // If hosted on Vercel (serverless) and user's own local Mac/PC engine is running on 3005,
+      // automatically bridge to localhost:3005 for unrestricted YouTube & playlist support.
+      if (originHealth?.serverless && typeof window !== "undefined" && window.location.hostname !== "localhost") {
+        const localHealth = await probeBackend("http://localhost:3005");
+        if (!active) return;
+        if (localHealth?.status === "ok") {
+          setApiBase("http://localhost:3005");
+          setEngineInput("http://localhost:3005");
+          setEngineReady(true);
+          setIsServerlessBackend(false);
+          setEngineLabel("Local Engine Active");
+          return;
+        }
+      }
+
+      setApiBase("");
+      setEngineReady(originHealth?.status === "ok");
+      setIsServerlessBackend(Boolean(originHealth?.serverless));
+      setEngineLabel(originHealth?.serverless ? "Vercel Serverless" : "Studio Engine");
+    }
+
+    void initEngine();
     return () => {
       active = false;
     };
-  }, []);
+  }, [probeBackend]);
 
   useEffect(() => {
     return () => {
@@ -181,6 +253,35 @@ export default function HomePage() {
       }
     };
   }, [readyFile]);
+
+  async function handleSaveEngineUrl(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = engineInput.trim().replace(/\/+$/, "");
+    if (!cleaned) {
+      localStorage.removeItem(STORAGE_API_KEY);
+      setApiBase(ENV_API_BASE);
+      const h = await probeBackend(ENV_API_BASE);
+      setEngineReady(h?.status === "ok");
+      setIsServerlessBackend(Boolean(h?.serverless));
+      setEngineLabel(h?.serverless ? "Vercel Serverless" : "Studio Engine");
+      setShowEngineModal(false);
+      return;
+    }
+
+    const health = await probeBackend(cleaned);
+    if (!health || health.status !== "ok") {
+      setError(`Could not reach LinkDrop engine at ${cleaned}/api/health.`);
+      return;
+    }
+
+    localStorage.setItem(STORAGE_API_KEY, cleaned);
+    setApiBase(cleaned);
+    setEngineReady(true);
+    setIsServerlessBackend(Boolean(health.serverless));
+    setEngineLabel(cleaned.includes("localhost") ? "Local Engine Active" : "Custom Engine Active");
+    setError("");
+    setShowEngineModal(false);
+  }
 
   function stopPolling() {
     if (pollTimerRef.current) {
@@ -221,7 +322,7 @@ export default function HomePage() {
     setDownloading(false);
 
     if (jobId) {
-      await fetch(apiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`), {
+      await fetch(buildApiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`), {
         method: "DELETE",
       }).catch(() => {});
     }
@@ -240,7 +341,7 @@ export default function HomePage() {
       if (playlistOverride === true) query.set("playlist", "1");
       if (playlistOverride === false) query.set("playlist", "0");
 
-      const res = await fetch(apiUrl(`/api/info?${query.toString()}`));
+      const res = await fetch(buildApiUrl(`/api/info?${query.toString()}`));
       const rawText = await res.text();
       const data = parseJsonSafe(rawText);
 
@@ -253,7 +354,7 @@ export default function HomePage() {
         }
         if (res.status === 504) {
           throw new Error(
-            "The serverless host timed out. Host the Docker backend on Railway, Render, or a VPS and set NEXT_PUBLIC_API_BASE_URL.",
+            "The serverless host timed out. Click the Engine button at the top to connect a Docker / Tunnel backend.",
           );
         }
         throw new Error(apiError || `Could not fetch media info (HTTP ${res.status}).`);
@@ -303,7 +404,7 @@ export default function HomePage() {
     });
 
     try {
-      const startRes = await fetch(apiUrl("/api/playlist"), {
+      const startRes = await fetch(buildApiUrl("/api/playlist"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -328,16 +429,23 @@ export default function HomePage() {
       const jobId = startData.jobId;
       activePlaylistJobRef.current = jobId;
 
-      // Poll live job status every 1.1s until ready, failed, or cancelled (no idle HTTP timeout!)
       await new Promise<void>((resolve, reject) => {
         const checkStatus = async () => {
           try {
-            const pollRes = await fetch(apiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`));
+            const pollRes = await fetch(
+              buildApiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`),
+            );
             const pollRaw = await pollRes.text();
             const snap = parseJsonSafe(pollRaw) as unknown as PlaylistJobProgress | null;
             if (!pollRes.ok || !snap) {
               stopPolling();
-              reject(new Error("Playlist download session ended unexpectedly."));
+              reject(
+                new Error(
+                  isServerlessBackend
+                    ? "Serverless hosts cannot persist multi-track background jobs. Connect a Local Tunnel or Docker backend in Engine Settings."
+                    : "Playlist download session ended unexpectedly.",
+                ),
+              );
               return;
             }
 
@@ -346,7 +454,7 @@ export default function HomePage() {
             if (snap.state === "ready") {
               stopPolling();
               activePlaylistJobRef.current = null;
-              const fileHref = apiUrl(`/api/playlist/file?jobId=${encodeURIComponent(jobId)}`);
+              const fileHref = buildApiUrl(`/api/playlist/file?jobId=${encodeURIComponent(jobId)}`);
               setReadyFile({
                 downloadHref: fileHref,
                 filename: snap.filename,
@@ -354,7 +462,6 @@ export default function HomePage() {
                 isObjectUrl: false,
               });
 
-              // Stream directly to browser Downloads (zero JS memory usage even for multi-GB ZIPs)
               const a = document.createElement("a");
               a.href = fileHref;
               a.download = snap.filename;
@@ -414,18 +521,18 @@ export default function HomePage() {
         title: info.title,
       });
 
-      const res = await fetch(apiUrl(`/api/download?${params.toString()}`), {
+      const res = await fetch(buildApiUrl(`/api/download?${params.toString()}`), {
         signal: controller.signal,
       });
       if (!res.ok) {
         if (res.status === 413) {
           throw new Error(
-            "File exceeds this serverless host's 4.5 MB response limit. Deploy with Docker (Railway / Render / VPS) for large HD videos.",
+            "File exceeds Vercel's 4.5 MB serverless limit. Connect a Tunnel (`npm run tunnel`) or Docker backend via Engine Settings.",
           );
         }
         if (res.status === 504) {
           throw new Error(
-            "Download timed out on serverless host. Deploy with Docker (Railway / Render / VPS) for full-length downloads.",
+            "Download timed out on serverless host. Connect a Tunnel (`npm run tunnel`) or Docker backend via Engine Settings.",
           );
         }
         const rawErr = await res.text();
@@ -514,31 +621,79 @@ export default function HomePage() {
             >
               <ArrowDownToLine className="h-4.5 w-4.5 text-white" strokeWidth={2.4} aria-hidden="true" />
             </div>
-            <div className="flex items-center gap-2.5">
-              <span className="text-base font-bold tracking-tight text-white sm:text-lg">LinkDrop</span>
-              <span className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400 sm:inline-flex">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    engineReady === false
-                      ? "bg-amber-400"
-                      : engineReady === true
-                        ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
-                        : "bg-zinc-500"
-                  }`}
-                />
-                {engineReady === false ? "Degraded" : "Studio Engine"}
-              </span>
-            </div>
+            <span className="text-base font-bold tracking-tight text-white sm:text-lg">LinkDrop</span>
           </div>
 
-          <Link
-            href="/terms"
-            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
-          >
-            <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-            <span>Terms &amp; Copyright</span>
-          </Link>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowEngineModal((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.08] hover:text-white"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  engineReady === false
+                    ? "bg-amber-400"
+                    : isServerlessBackend
+                      ? "bg-sky-400"
+                      : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+                }`}
+              />
+              <Server className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+              <span>{engineLabel}</span>
+            </button>
+
+            <Link
+              href="/terms"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+              <span className="hidden sm:inline">Terms &amp; Copyright</span>
+              <span className="sm:hidden">Terms</span>
+            </Link>
+          </div>
         </div>
+
+        {/* Collapsible Engine Connection Drawer (for Vercel <-> Local Tunnel / Docker VPS) */}
+        {showEngineModal && (
+          <div className="border-t border-white/[0.08] bg-zinc-950/95 px-4 py-4 backdrop-blur-xl sm:px-6">
+            <form onSubmit={handleSaveEngineUrl} className="mx-auto max-w-2xl space-y-3">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-bold text-white">
+                  Backend Download Engine (Split Hosting / Tunnel)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowEngineModal(false)}
+                  className="text-xs text-zinc-400 hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-zinc-400">
+                Vercel serverless caps downloads at 4.5 MB and uses datacenter IPs blocked by YouTube.
+                To unlock full 4K/8K videos and unlimited playlists on Vercel from anywhere, run{" "}
+                <code className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">npm run tunnel</code>{" "}
+                locally (or deploy Docker on Railway/Render/VPS) and paste the HTTPS URL below:
+              </p>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={engineInput}
+                  onChange={(e) => setEngineInput(e.target.value)}
+                  placeholder="https://your-tunnel-or-docker-api.trycloudflare.com (leave empty for default)"
+                  className="flex-1 rounded-xl border border-white/15 bg-zinc-900 px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-indigo-500"
+                >
+                  Save Engine
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
       </header>
 
       {/* Main Content */}
@@ -802,7 +957,7 @@ export default function HomePage() {
         {/* Media Result Studio Card */}
         {info && (
           <section className="animate-fade-slide-up mx-auto mt-8 w-full max-w-2xl overflow-hidden rounded-3xl border border-white/12 bg-zinc-900/90 shadow-2xl shadow-black/70 backdrop-blur-xl">
-            {/* Single Video <-> Full Playlist Switch Banner when URL contains both v= and list= */}
+            {/* Single Video <-> Full Playlist Switch Banner */}
             {info.canSwitchPlaylist && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-white/[0.03] px-5 py-2.5 text-xs">
                 <span className="inline-flex items-center gap-2 text-zinc-300">

@@ -399,6 +399,7 @@ export function mapYtdlpError(stderr: string): string {
     lower.includes("private video") ||
     lower.includes("sign in to confirm your age") ||
     lower.includes("login required") ||
+    lower.includes("only works when logged-in") ||
     lower.includes("members-only") ||
     lower.includes("requires authentication")
   ) {
