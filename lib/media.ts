@@ -25,6 +25,7 @@ export interface PlaylistEntryInfo {
 }
 
 export interface MediaInfo {
+  id?: string;
   title: string;
   thumbnail: string | null;
   duration: number | null;
@@ -32,9 +33,11 @@ export interface MediaInfo {
   kind: "media" | "direct";
   directUrl?: string;
   directExtension?: string;
+  directSize?: number | null;
   hasVideo: boolean;
   hasAudio: boolean;
   videoQualities: number[];
+  videoSizeMap?: Record<number, number>;
   audioBitrates: AudioBitrate[];
   isPlaylist?: boolean;
   canSwitchPlaylist?: boolean;
@@ -297,13 +300,19 @@ function buildSingleItemScopeArgs(url: string): string[] {
 
 export function buildBaseYtdlpArgs(
   bins: RuntimeBinaries,
-  forceIpv4 = false,
+  forceIpv4 = true,
   customCookiesPath?: string,
 ): string[] {
   const args: string[] = [
     "--no-warnings",
     "--socket-timeout",
-    "15",
+    "10",
+    "--concurrent-fragments",
+    "8",
+    "--buffer-size",
+    "64K",
+    "--http-chunk-size",
+    "10M",
     "--js-runtimes",
     `node:${process.execPath}`,
     ...(customCookiesPath ? ["--cookies", customCookiesPath] : resolveCookiesArgs()),
@@ -683,6 +692,10 @@ interface YtdlpFormatItem {
   vcodec?: string;
   acodec?: string;
   abr?: number;
+  vbr?: number;
+  tbr?: number;
+  filesize?: number | null;
+  filesize_approx?: number | null;
   ext?: string;
   protocol?: string;
 }
@@ -759,6 +772,7 @@ export function isAvailablePlaylistEntry(entry: YtdlpFlatEntry | null | undefine
 }
 
 function extractAvailableStreams(entry: {
+  duration?: number;
   vcodec?: string;
   acodec?: string;
   formats?: YtdlpFormatItem[];
@@ -766,16 +780,45 @@ function extractAvailableStreams(entry: {
   hasVideo: boolean;
   hasAudio: boolean;
   videoQualities: number[];
+  videoSizeMap: Record<number, number>;
   audioBitrates: AudioBitrate[];
 } {
   const qualitySet = new Set<number>();
+  const videoBytesByRes = new Map<number, { bytes: number; isH264: boolean }>();
   let hasVideo = false;
   let hasAudio = false;
   let maxAbr = 0;
+  let bestAudioBytes = 0;
+  const dur = typeof entry.duration === "number" && entry.duration > 0 ? entry.duration : 0;
+
+  const estimateFormatBytes = (f: YtdlpFormatItem): number => {
+    if (typeof f.filesize === "number" && f.filesize > 0) return f.filesize;
+    if (typeof f.filesize_approx === "number" && f.filesize_approx > 0) return f.filesize_approx;
+    const rateKbps = f.tbr || f.vbr || f.abr || 0;
+    if (dur > 0 && rateKbps > 0) return Math.round((rateKbps * 1000 * dur) / 8);
+    return 0;
+  };
 
   if (Array.isArray(entry.formats) && entry.formats.length > 0) {
+    // First pass: find best audio stream size for merged MP4 size estimation
     for (const f of entry.formats) {
-      if (f.protocol === "mhtml" || f.ext === "mhtml") continue; // Skip storyboard sprite sheets
+      if (f.protocol === "mhtml" || f.ext === "mhtml") continue;
+      const vPresent = Boolean(f.vcodec && f.vcodec !== "none");
+      const aPresent = Boolean(f.acodec && f.acodec !== "none");
+      if (aPresent) {
+        hasAudio = true;
+        if (typeof f.abr === "number" && f.abr > maxAbr) {
+          maxAbr = f.abr;
+        }
+        if (!vPresent) {
+          const ab = estimateFormatBytes(f);
+          if (ab > bestAudioBytes) bestAudioBytes = ab;
+        }
+      }
+    }
+
+    for (const f of entry.formats) {
+      if (f.protocol === "mhtml" || f.ext === "mhtml") continue;
 
       const vPresent = Boolean(f.vcodec && f.vcodec !== "none");
       const aPresent = Boolean(f.acodec && f.acodec !== "none");
@@ -788,17 +831,22 @@ function extractAvailableStreams(entry: {
             : f.height;
         if (typeof dim === "number" && dim >= 144) {
           qualitySet.add(dim);
+          const vBytes = estimateFormatBytes(f);
+          if (vBytes > 0) {
+            const totalEst = aPresent ? vBytes : vBytes + bestAudioBytes;
+            const isH264 = Boolean(f.vcodec?.startsWith("avc1") || f.vcodec?.includes("h264"));
+            const prev = videoBytesByRes.get(dim);
+            if (
+              !prev ||
+              (dim <= 1080 && isH264 && !prev.isH264) ||
+              (isH264 === prev.isH264 && totalEst > prev.bytes)
+            ) {
+              videoBytesByRes.set(dim, { bytes: totalEst, isH264 });
+            }
+          }
         }
       }
 
-      if (aPresent) {
-        hasAudio = true;
-        if (typeof f.abr === "number" && f.abr > maxAbr) {
-          maxAbr = f.abr;
-        }
-      }
-
-      // Combined progressive streams where yt-dlp leaves vcodec/acodec unspecified
       if (f.vcodec === undefined && f.acodec === undefined && f.ext) {
         if (["mp4", "webm", "mov"].includes(f.ext)) {
           hasVideo = true;
@@ -814,6 +862,10 @@ function extractAvailableStreams(entry: {
   }
 
   const videoQualities = Array.from(qualitySet).sort((a, b) => b - a);
+  const videoSizeMap: Record<number, number> = {};
+  for (const [res, info] of videoBytesByRes.entries()) {
+    videoSizeMap[res] = info.bytes;
+  }
 
   let audioBitrates: AudioBitrate[] = [];
   if (hasAudio) {
@@ -826,12 +878,11 @@ function extractAvailableStreams(entry: {
     }
   }
 
-  return { hasVideo, hasAudio, videoQualities, audioBitrates };
+  return { hasVideo, hasAudio, videoQualities, videoSizeMap, audioBitrates };
 }
 
-async function probeFirstPlaylistTrackStreams(
+async function probePlaylistSampleStreams(
   playlistUrl: string,
-  firstEntry: YtdlpFlatEntry,
   bins: RuntimeBinaries,
   customCookiesPath?: string,
 ): Promise<{
@@ -840,32 +891,19 @@ async function probeFirstPlaylistTrackStreams(
   videoQualities: number[];
   audioBitrates: AudioBitrate[];
 } | null> {
-  let probeTarget = firstEntry.webpage_url || firstEntry.url || "";
-  if (!probeTarget && firstEntry.id && /^[A-Za-z0-9_-]{11}$/.test(firstEntry.id)) {
-    probeTarget = `https://www.youtube.com/watch?v=${firstEntry.id}`;
-  } else if (probeTarget && !/^https?:\/\//i.test(probeTarget)) {
-    try {
-      probeTarget = new URL(probeTarget, playlistUrl).toString();
-    } catch {
-      probeTarget = "";
-    }
-  }
-
-  const check = probeTarget ? await validateSafeUrl(probeTarget) : { valid: false };
-  const target = check.valid && check.url ? check.url : playlistUrl;
-  const scopeArgs = check.valid && check.url ? ["--no-playlist"] : ["--playlist-items", "1"];
-
   try {
     const res = await runBinary(
       bins.ytdlpPath,
       [
         "--dump-single-json",
-        ...buildBaseYtdlpArgs(bins, false, customCookiesPath),
-        ...scopeArgs,
+        ...buildBaseYtdlpArgs(bins, true, customCookiesPath),
+        "--playlist-items",
+        "1",
+        "--ignore-errors",
         "--",
-        target,
+        playlistUrl,
       ],
-      { timeoutMs: 18_000, extraPathDir: bins.extraPathDir },
+      { timeoutMs: 14_000, extraPathDir: bins.extraPathDir },
     );
     if (res.code === 0 && res.stdout.trim()) {
       const data = JSON.parse(res.stdout) as YtdlpInfoJson;
@@ -879,12 +917,23 @@ async function probeFirstPlaylistTrackStreams(
   return null;
 }
 
+const INFO_CACHE_TTL_MS = 2 * 60 * 1000;
+const infoCache = new Map<string, { expiresAt: number; data: MediaInfo }>();
+
 export async function fetchMediaInfo(
   url: string,
   options?: { playlist?: boolean; cookiesText?: string },
 ): Promise<MediaInfo> {
+  const cacheKey = `${url}|${options?.playlist ?? "auto"}|${options?.cookiesText ? "auth" : "anon"}`;
+  const cached = infoCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
   if (getExtensionFromUrl(url)) {
-    return fallbackWebpageInfo(url);
+    const direct = await fallbackWebpageInfo(url);
+    infoCache.set(cacheKey, { expiresAt: Date.now() + INFO_CACHE_TTL_MS, data: direct });
+    return direct;
   }
 
   let cookieDir: string | null = null;
@@ -896,7 +945,9 @@ export async function fetchMediaInfo(
   }
 
   try {
-    return await fetchMediaInfoInternal(url, options, customCookiesPath);
+    const result = await fetchMediaInfoInternal(url, options, customCookiesPath);
+    infoCache.set(cacheKey, { expiresAt: Date.now() + INFO_CACHE_TTL_MS, data: result });
+    return result;
   } finally {
     if (cookieDir) {
       await fs.rm(cookieDir, { recursive: true, force: true }).catch(() => {});
@@ -919,7 +970,13 @@ async function fetchMediaInfoInternal(
   let lastErr: Error | null = null;
   let res: { stdout: string; stderr: string; code: number | null } | null = null;
 
-  for (const forceIpv4 of [false, true]) {
+  // Launch sample stream probe concurrently with flat-playlist listing (saves 3-5 seconds)
+  const sampleProbePromise = wantPlaylist
+    ? probePlaylistSampleStreams(url, bins, customCookiesPath)
+    : Promise.resolve(null);
+
+  // Try fast IPv4 first to avoid broken dual-stack IPv6 stalls; fall back to default stack if needed
+  for (const forceIpv4 of [true, false]) {
     try {
       const scopeArgs = wantPlaylist
         ? ["--yes-playlist", "--flat-playlist", "--ignore-errors"]
@@ -933,7 +990,7 @@ async function fetchMediaInfoInternal(
           "--",
           url,
         ],
-        { timeoutMs: 45_000, extraPathDir: bins.extraPathDir },
+        { timeoutMs: 35_000, extraPathDir: bins.extraPathDir },
       );
       if (res.stdout.trim() && (res.code === 0 || wantPlaylist)) {
         break;
@@ -977,13 +1034,8 @@ async function fetchMediaInfoInternal(
         throw new Error("No available public tracks were found in this playlist.");
       }
 
-      // Probe first playable track to return ONLY the exact streams & resolutions actually available
-      const probed = await probeFirstPlaylistTrackStreams(
-        url,
-        firstPlayable,
-        bins,
-        customCookiesPath,
-      );
+      // Await the concurrent sample stream probe for real playlist resolutions
+      const probed = await sampleProbePromise;
       const hasVideo = probed ? probed.hasVideo : true;
       const hasAudio = probed ? probed.hasAudio : true;
       const videoQualities = probed ? probed.videoQualities : [];
@@ -1023,6 +1075,7 @@ async function fetchMediaInfoInternal(
     }
 
     return {
+      id: entry.id || parsed.id,
       title: entry.title || parsed.title || "Untitled Media",
       thumbnail: pickBestThumbnail(entry) || pickBestThumbnail(parsed),
       duration:
@@ -1036,6 +1089,7 @@ async function fetchMediaInfoInternal(
       hasVideo: streams.hasVideo,
       hasAudio: streams.hasAudio,
       videoQualities: streams.videoQualities,
+      videoSizeMap: streams.videoSizeMap,
       audioBitrates: streams.audioBitrates,
       isPlaylist: false,
       canSwitchPlaylist: playlistClass.hasPlaylistContext && !playlistClass.isStandalonePlaylist,
@@ -1076,6 +1130,8 @@ export function buildFormatSelectionArgs(
       "mp3",
       "--audio-quality",
       `${bitrate}K`,
+      "--postprocessor-args",
+      "ExtractAudio+ffmpeg:-threads 0",
       "--convert-thumbnails",
       "jpg",
       "--embed-thumbnail",
@@ -1089,15 +1145,17 @@ export function buildFormatSelectionArgs(
       : `res:${height},fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a`
     : "res,fps,hdr,br,vcodec:h264,acodec:m4a,ext:mp4:m4a";
 
+  // Prefer native m4a (AAC) audio so FFmpeg performs instant `-c copy` muxing (~0.1s)
+  // instead of CPU-decoding and re-encoding the entire audio track.
   return [
     "-f",
-    "bestvideo+bestaudio/best/bestvideo",
+    "bestvideo+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best/bestvideo",
     "-S",
     sortOrder,
     "--merge-output-format",
     "mp4",
     "--postprocessor-args",
-    "Merger+ffmpeg:-c:a aac -b:a 320k -movflags +faststart",
+    "Merger+ffmpeg:-movflags +faststart",
   ];
 }
 
@@ -1161,6 +1219,7 @@ export async function prepareMediaDownload(params: {
   audioBitrate?: AudioBitrate;
   titleHint?: string;
   cookiesText?: string;
+  sectionArg?: string;
   signal?: AbortSignal;
 }): Promise<PreparedDownload> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "linkdrop-"));
@@ -1191,6 +1250,9 @@ export async function prepareMediaDownload(params: {
     const buildModeArgs = (forceIpv4: boolean): string[] => [
       ...buildBaseYtdlpArgs(bins, forceIpv4, customCookiesPath),
       ...buildSingleItemScopeArgs(params.url),
+      ...(params.sectionArg
+        ? ["--download-sections", params.sectionArg, "--force-keyframes-at-cuts"]
+        : []),
       ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
       ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
       "-o",
@@ -1207,7 +1269,7 @@ export async function prepareMediaDownload(params: {
     let run: { stdout: string; stderr: string; code: number | null } | null = null;
     let lastErr: Error | null = null;
 
-    for (const forceIpv4 of [false, true]) {
+    for (const forceIpv4 of [true, false]) {
       try {
         run = await runBinary(bins.ytdlpPath, buildModeArgs(forceIpv4), {
           timeoutMs: DOWNLOAD_TIMEOUT_MS,

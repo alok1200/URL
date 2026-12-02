@@ -8,6 +8,7 @@ import {
   isBlockedIp,
   resetRateLimitForTest,
   sanitizeFilename,
+  validateClipSection,
   validateCookiesText,
   validatePlaylistItems,
   validateQuality,
@@ -151,6 +152,15 @@ describe("security & playlist checklist", () => {
     ].join("\n");
     expect(validateCookiesText(validNetscape).valid).toBe(true);
     expect(validateCookiesText("not a valid cookie file").valid).toBe(false);
+  });
+
+  it("validates clip trim ranges safely", () => {
+    expect(validateClipSection("0:15", "1:05")).toEqual({
+      valid: true,
+      sectionArg: "*15-65",
+    });
+    expect(validateClipSection("1:30", "0:45").valid).toBe(false);
+    expect(validateClipSection("0:10; rm -rf /", "0:20").valid).toBe(false);
   });
 
   it("sanitizes filenames and maps yt-dlp errors clearly", () => {

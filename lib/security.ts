@@ -283,6 +283,44 @@ export function validatePlaylistItems(raw?: string | null): {
   return { valid: true, items: nums.join(","), count: nums.length };
 }
 
+function parseTimeToSeconds(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d{1,5}$/.test(trimmed)) return Number(trimmed);
+  const parts = trimmed.split(":");
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !/^\d{1,2}$/.test(p))) {
+    return null;
+  }
+  const nums = parts.map(Number);
+  if (parts.length === 2) {
+    const [m, s] = nums;
+    return s < 60 ? m * 60 + s : null;
+  }
+  const [h, m, s] = nums;
+  return m < 60 && s < 60 ? h * 3600 + m * 60 + s : null;
+}
+
+export function validateClipSection(
+  startRaw?: string | null,
+  endRaw?: string | null,
+): { valid: boolean; sectionArg?: string; error?: string } {
+  const sClean = (startRaw || "").trim();
+  const eClean = (endRaw || "").trim();
+  if (!sClean && !eClean) return { valid: true };
+  if (!sClean || !eClean) {
+    return { valid: false, error: "Provide both start and end times (e.g. 0:15 to 0:45) to trim a clip." };
+  }
+  const startSec = parseTimeToSeconds(sClean);
+  const endSec = parseTimeToSeconds(eClean);
+  if (startSec === null || endSec === null) {
+    return { valid: false, error: "Invalid time format. Use MM:SS or HH:MM:SS (e.g. 0:30)." };
+  }
+  if (endSec <= startSec) {
+    return { valid: false, error: "Clip end time must be greater than start time." };
+  }
+  return { valid: true, sectionArg: `*${startSec}-${endSec}` };
+}
+
 export function validateCookiesText(raw?: string | null): {
   valid: boolean;
   cookiesText?: string;
