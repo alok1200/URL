@@ -182,9 +182,12 @@ export default function HomePage() {
     let active = true;
 
     async function initEngine() {
+      const isLocalOrigin =
+        typeof window !== "undefined" &&
+        (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
       const saved =
         typeof window !== "undefined" ? (localStorage.getItem(STORAGE_API_KEY) || "").trim() : "";
-      const preferred = saved || ENV_API_BASE;
+      const preferred = saved || (!isLocalOrigin ? ENV_API_BASE : "");
 
       if (preferred) {
         const health = await probeBackend(preferred);

@@ -6,7 +6,7 @@
     "dev": "next dev -p 3005",
     "build": "next build",
     "start": "next start -p 3005",
-    "tunnel": "npx --yes cloudflared tunnel --url http://localhost:3005",
+    "tunnel": "npx --yes cloudflared tunnel --protocol http2 --url http://localhost:3005",
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "update-ytdlp": "yt-dlp -U || pip install -U \"yt-dlp[default]\""
