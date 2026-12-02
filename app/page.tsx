@@ -224,6 +224,45 @@ export default function HomePage() {
     }
   }, []);
 
+  /**
+   * Resilient API fetch: retries once on transient tunnel hiccups, and if a saved
+   * tunnel engine is offline, automatically clears it and falls back to same-origin.
+   */
+  const fetchWithFailover = useCallback(
+    async (path: string, init?: RequestInit): Promise<Response> => {
+      try {
+        return await fetch(buildApiUrl(path), init);
+      } catch (firstErr) {
+        if (init?.signal?.aborted) throw firstErr;
+        // Retry once after 900ms in case cloudflared re-established an edge stream
+        await new Promise((r) => setTimeout(r, 900));
+        try {
+          return await fetch(buildApiUrl(path), init);
+        } catch (secondErr) {
+          if (apiBase && !init?.signal?.aborted) {
+            const alive = await probeBackend(apiBase);
+            if (!alive) {
+              if (typeof window !== "undefined") {
+                localStorage.removeItem(STORAGE_API_KEY);
+              }
+              setApiBase("");
+              setEngineInput("");
+              const originH = await probeBackend("");
+              setEngineReady(originH?.status === "ok");
+              setIsServerlessBackend(Boolean(originH?.serverless));
+              setEngineLabel(originH?.serverless ? "Vercel Serverless" : "Studio Engine");
+              return await fetch(path, init);
+            }
+          }
+          throw new Error(
+            "Network connection interrupted while reaching the download server. Please click Fetch again.",
+          );
+        }
+      }
+    },
+    [apiBase, buildApiUrl, probeBackend],
+  );
+
   const recordHistory = useCallback((targetLink: string, media: MediaInfoResponse) => {
     if (typeof window === "undefined") return;
     setRecentHistory((prev) => {
@@ -483,7 +522,7 @@ export default function HomePage() {
       if (playlistOverride === false) query.set("playlist", "0");
 
       let res = savedCookiesTxt
-        ? await fetch(buildApiUrl("/api/info"), {
+        ? await fetchWithFailover("/api/info", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -492,7 +531,7 @@ export default function HomePage() {
               cookiesText: savedCookiesTxt,
             }),
           })
-        : await fetch(buildApiUrl(`/api/info?${query.toString()}`));
+        : await fetchWithFailover(`/api/info?${query.toString()}`);
       let rawText = await res.text();
       let data = parseJsonSafe(rawText);
 
@@ -625,7 +664,7 @@ export default function HomePage() {
       const playlistItemsParam =
         selectedTrackIndices.length > 0 ? selectedTrackIndices.join(",") : undefined;
 
-      const startRes = await fetch(buildApiUrl("/api/playlist"), {
+      const startRes = await fetchWithFailover("/api/playlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -751,7 +790,7 @@ export default function HomePage() {
 
       // Fast zero-buffering path on dedicated/local engines
       if (!isServerlessBackend) {
-        const prepRes = await fetch(buildApiUrl("/api/download"), {
+        const prepRes = await fetchWithFailover("/api/download", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -795,7 +834,7 @@ export default function HomePage() {
       }
 
       const res = savedCookiesTxt
-        ? await fetch(buildApiUrl("/api/download"), {
+        ? await fetchWithFailover("/api/download", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -809,7 +848,7 @@ export default function HomePage() {
             }),
             signal: controller.signal,
           })
-        : await fetch(buildApiUrl(`/api/download?${params.toString()}`), {
+        : await fetchWithFailover(`/api/download?${params.toString()}`, {
             signal: controller.signal,
           });
       if (!res.ok) {
