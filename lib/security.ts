@@ -283,6 +283,30 @@ export function validatePlaylistItems(raw?: string | null): {
   return { valid: true, items: nums.join(","), count: nums.length };
 }
 
+export function validateCookiesText(raw?: string | null): {
+  valid: boolean;
+  cookiesText?: string;
+  error?: string;
+} {
+  if (!raw || !raw.trim()) return { valid: true };
+  if (raw.length > 262_144 || raw.includes("\0")) {
+    return { valid: false, error: "Cookies file is invalid or exceeds 256 KB." };
+  }
+  const lines = raw.split(/\r?\n/);
+  const hasNetscapeRow = lines.some((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) return false;
+    return trimmed.split("\t").length >= 7;
+  });
+  if (!hasNetscapeRow) {
+    return {
+      valid: false,
+      error: "Invalid cookies.txt format. Export cookies in Netscape format (7 tab-separated columns).",
+    };
+  }
+  return { valid: true, cookiesText: raw };
+}
+
 export function buildCorsHeaders(request?: Request): Record<string, string> {
   const configured = process.env.CORS_ORIGIN?.trim() || "*";
   const reqOrigin = request?.headers.get("origin")?.trim();

@@ -295,14 +295,18 @@ function buildSingleItemScopeArgs(url: string): string[] {
   return ["--playlist-items", "1"];
 }
 
-export function buildBaseYtdlpArgs(bins: RuntimeBinaries, forceIpv4 = false): string[] {
+export function buildBaseYtdlpArgs(
+  bins: RuntimeBinaries,
+  forceIpv4 = false,
+  customCookiesPath?: string,
+): string[] {
   const args: string[] = [
     "--no-warnings",
     "--socket-timeout",
     "15",
     "--js-runtimes",
     `node:${process.execPath}`,
-    ...resolveCookiesArgs(),
+    ...(customCookiesPath ? ["--cookies", customCookiesPath] : resolveCookiesArgs()),
   ];
 
   if (forceIpv4) {
@@ -829,6 +833,7 @@ async function probeFirstPlaylistTrackStreams(
   playlistUrl: string,
   firstEntry: YtdlpFlatEntry,
   bins: RuntimeBinaries,
+  customCookiesPath?: string,
 ): Promise<{
   hasVideo: boolean;
   hasAudio: boolean;
@@ -853,7 +858,13 @@ async function probeFirstPlaylistTrackStreams(
   try {
     const res = await runBinary(
       bins.ytdlpPath,
-      ["--dump-single-json", ...buildBaseYtdlpArgs(bins, false), ...scopeArgs, "--", target],
+      [
+        "--dump-single-json",
+        ...buildBaseYtdlpArgs(bins, false, customCookiesPath),
+        ...scopeArgs,
+        "--",
+        target,
+      ],
       { timeoutMs: 18_000, extraPathDir: bins.extraPathDir },
     );
     if (res.code === 0 && res.stdout.trim()) {
@@ -870,12 +881,34 @@ async function probeFirstPlaylistTrackStreams(
 
 export async function fetchMediaInfo(
   url: string,
-  options?: { playlist?: boolean },
+  options?: { playlist?: boolean; cookiesText?: string },
 ): Promise<MediaInfo> {
   if (getExtensionFromUrl(url)) {
     return fallbackWebpageInfo(url);
   }
 
+  let cookieDir: string | null = null;
+  let customCookiesPath: string | undefined;
+  if (options?.cookiesText) {
+    cookieDir = await fs.mkdtemp(path.join(os.tmpdir(), "linkdrop-ck-"));
+    customCookiesPath = path.join(cookieDir, "cookies.txt");
+    await fs.writeFile(customCookiesPath, options.cookiesText, { mode: 0o600 });
+  }
+
+  try {
+    return await fetchMediaInfoInternal(url, options, customCookiesPath);
+  } finally {
+    if (cookieDir) {
+      await fs.rm(cookieDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+async function fetchMediaInfoInternal(
+  url: string,
+  options?: { playlist?: boolean },
+  customCookiesPath?: string,
+): Promise<MediaInfo> {
   const playlistClass = classifyPlaylistUrl(url);
   const wantPlaylist =
     options?.playlist === true ||
@@ -893,7 +926,13 @@ export async function fetchMediaInfo(
         : buildSingleItemScopeArgs(url);
       res = await runBinary(
         bins.ytdlpPath,
-        ["--dump-single-json", ...buildBaseYtdlpArgs(bins, forceIpv4), ...scopeArgs, "--", url],
+        [
+          "--dump-single-json",
+          ...buildBaseYtdlpArgs(bins, forceIpv4, customCookiesPath),
+          ...scopeArgs,
+          "--",
+          url,
+        ],
         { timeoutMs: 45_000, extraPathDir: bins.extraPathDir },
       );
       if (res.stdout.trim() && (res.code === 0 || wantPlaylist)) {
@@ -939,7 +978,12 @@ export async function fetchMediaInfo(
       }
 
       // Probe first playable track to return ONLY the exact streams & resolutions actually available
-      const probed = await probeFirstPlaylistTrackStreams(url, firstPlayable, bins);
+      const probed = await probeFirstPlaylistTrackStreams(
+        url,
+        firstPlayable,
+        bins,
+        customCookiesPath,
+      );
       const hasVideo = probed ? probed.hasVideo : true;
       const hasAudio = probed ? probed.hasAudio : true;
       const videoQualities = probed ? probed.videoQualities : [];
@@ -1116,6 +1160,7 @@ export async function prepareMediaDownload(params: {
   height?: number;
   audioBitrate?: AudioBitrate;
   titleHint?: string;
+  cookiesText?: string;
   signal?: AbortSignal;
 }): Promise<PreparedDownload> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "linkdrop-"));
@@ -1134,11 +1179,17 @@ export async function prepareMediaDownload(params: {
       );
     }
 
+    let customCookiesPath: string | undefined;
+    if (params.cookiesText) {
+      customCookiesPath = path.join(tempDir, "req-cookies.txt");
+      await fs.writeFile(customCookiesPath, params.cookiesText, { mode: 0o600 });
+    }
+
     const bins = await resolveRuntimeBinaries();
     const outTemplate = path.join(tempDir, "output.%(ext)s");
 
     const buildModeArgs = (forceIpv4: boolean): string[] => [
-      ...buildBaseYtdlpArgs(bins, forceIpv4),
+      ...buildBaseYtdlpArgs(bins, forceIpv4, customCookiesPath),
       ...buildSingleItemScopeArgs(params.url),
       ...(MAX_FILESIZE_MB > 0 ? ["--max-filesize", `${MAX_FILESIZE_MB}M`] : []),
       ...(MAX_DURATION_SEC > 0 ? ["--match-filters", `duration <=? ${MAX_DURATION_SEC}`] : []),
@@ -1181,7 +1232,17 @@ export async function prepareMediaDownload(params: {
     }
 
     const files = await fs.readdir(tempDir);
-    const ignoredSuffixes = [".part", ".ytdl", ".temp", ".jpg", ".jpeg", ".png", ".webp", ".json"];
+    const ignoredSuffixes = [
+      ".part",
+      ".ytdl",
+      ".temp",
+      ".jpg",
+      ".jpeg",
+      ".png",
+      ".webp",
+      ".json",
+      ".txt",
+    ];
     const candidates = files.filter(
       (f) => f.startsWith("output.") && !ignoredSuffixes.some((s) => f.toLowerCase().endsWith(s)),
     );

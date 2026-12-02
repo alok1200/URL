@@ -92,6 +92,7 @@ export async function startPlaylistJob(params: {
   titleHint?: string;
   expectedTotal?: number;
   playlistItems?: string;
+  cookiesText?: string;
 }): Promise<{ jobId: string } | { error: string; status: number }> {
   sweepExpiredJobs();
 
@@ -145,6 +146,12 @@ export async function startPlaylistJob(params: {
   // Run the unlimited playlist download + ZIP64 packaging asynchronously
   void (async () => {
     try {
+      let customCookiesPath: string | undefined;
+      if (params.cookiesText) {
+        customCookiesPath = path.join(tempDir, "req-cookies.txt");
+        await fs.writeFile(customCookiesPath, params.cookiesText, { mode: 0o600 });
+      }
+
       const bins = await resolveRuntimeBinaries();
       const outTemplate = path.join(
         tracksDir,
@@ -188,7 +195,7 @@ export async function startPlaylistJob(params: {
       };
 
       const buildPlaylistDownloadArgs = (forceIpv4: boolean): string[] => [
-        ...buildBaseYtdlpArgs(bins, forceIpv4),
+        ...buildBaseYtdlpArgs(bins, forceIpv4, customCookiesPath),
         "--yes-playlist",
         "--ignore-errors",
         "--newline",
@@ -218,6 +225,10 @@ export async function startPlaylistJob(params: {
         if (existing.length > 0 || run.code === 0) {
           break;
         }
+      }
+
+      if (customCookiesPath) {
+        await fs.rm(customCookiesPath, { force: true }).catch(() => {});
       }
 
       const rawFiles = (await fs.readdir(tracksDir)).filter(isCompletedMediaFile).sort();

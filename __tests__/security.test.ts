@@ -8,6 +8,7 @@ import {
   isBlockedIp,
   resetRateLimitForTest,
   sanitizeFilename,
+  validateCookiesText,
   validatePlaylistItems,
   validateQuality,
   validateUrlSyntax,
@@ -141,6 +142,15 @@ describe("security & playlist checklist", () => {
       count: 3,
     });
     expect(validatePlaylistItems("1; rm -rf /").valid).toBe(false);
+  });
+
+  it("validates Netscape cookies.txt format safely", () => {
+    const validNetscape = [
+      "# Netscape HTTP Cookie File",
+      ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tPREF\ttz=UTC",
+    ].join("\n");
+    expect(validateCookiesText(validNetscape).valid).toBe(true);
+    expect(validateCookiesText("not a valid cookie file").valid).toBe(false);
   });
 
   it("sanitizes filenames and maps yt-dlp errors clearly", () => {

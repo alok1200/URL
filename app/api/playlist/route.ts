@@ -3,6 +3,7 @@ import {
   buildCorsHeaders,
   checkRateLimit,
   getClientIp,
+  validateCookiesText,
   validatePlaylistItems,
   validateQuality,
   validateSafeUrl,
@@ -39,6 +40,7 @@ export async function POST(request: Request) {
     title?: string;
     expectedTotal?: number;
     playlistItems?: string;
+    cookiesText?: string;
     captcha?: string;
   };
 
@@ -85,6 +87,14 @@ export async function POST(request: Request) {
     );
   }
 
+  const cookieCheck = validateCookiesText(body.cookiesText);
+  if (!cookieCheck.valid) {
+    return NextResponse.json(
+      { error: cookieCheck.error || "Invalid cookies.txt." },
+      { status: 400, headers: cors },
+    );
+  }
+
   const started = await startPlaylistJob({
     url: urlCheck.url,
     mode,
@@ -94,6 +104,7 @@ export async function POST(request: Request) {
     expectedTotal:
       itemsCheck.count ?? (typeof body.expectedTotal === "number" ? body.expectedTotal : undefined),
     playlistItems: itemsCheck.items,
+    cookiesText: cookieCheck.cookiesText,
   });
 
   if ("error" in started) {

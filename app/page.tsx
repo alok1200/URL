@@ -17,6 +17,7 @@ import {
   FolderArchive,
   Globe,
   Image as ImageIcon,
+  KeyRound,
   Link2,
   ListVideo,
   Loader2,
@@ -25,6 +26,7 @@ import {
   ShieldCheck,
   Sparkles,
   Tv,
+  Upload,
   X,
 } from "lucide-react";
 
@@ -114,6 +116,7 @@ const AUDIO_TIER_META: Record<"320" | "256" | "192" | "128", { title: string; su
 
 const ENV_API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
 const STORAGE_API_KEY = "linkdrop_custom_api_base";
+const STORAGE_COOKIES_KEY = "linkdrop_cookies_txt";
 
 function parseJsonSafe(rawText: string): Record<string, unknown> | null {
   if (!rawText) return null;
@@ -142,6 +145,7 @@ export default function HomePage() {
 
   const [apiBase, setApiBase] = useState<string>(ENV_API_BASE);
   const [engineInput, setEngineInput] = useState<string>(ENV_API_BASE);
+  const [savedCookiesTxt, setSavedCookiesTxt] = useState<string>("");
   const [engineLabel, setEngineLabel] = useState<string>("Studio Engine");
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [isServerlessBackend, setIsServerlessBackend] = useState(false);
@@ -185,6 +189,12 @@ export default function HomePage() {
       const isLocalOrigin =
         typeof window !== "undefined" &&
         (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+      const storedCookies =
+        typeof window !== "undefined" ? localStorage.getItem(STORAGE_COOKIES_KEY) || "" : "";
+      if (storedCookies) {
+        setSavedCookiesTxt(storedCookies);
+      }
+
       const saved =
         typeof window !== "undefined" ? (localStorage.getItem(STORAGE_API_KEY) || "").trim() : "";
       const preferred = saved || (!isLocalOrigin ? ENV_API_BASE : "");
@@ -272,6 +282,29 @@ export default function HomePage() {
     setShowEngineModal(false);
   }
 
+  async function handleCookiesFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 262_144) {
+      setError("cookies.txt must be smaller than 256 KB.");
+      return;
+    }
+    const text = await file.text();
+    if (!text.includes("\t")) {
+      setError("Invalid cookies.txt file. Export cookies in Netscape format.");
+      return;
+    }
+    localStorage.setItem(STORAGE_COOKIES_KEY, text);
+    setSavedCookiesTxt(text);
+    setError("");
+    e.target.value = "";
+  }
+
+  function handleClearCookies() {
+    localStorage.removeItem(STORAGE_COOKIES_KEY);
+    setSavedCookiesTxt("");
+  }
+
   function stopPolling() {
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
@@ -334,7 +367,17 @@ export default function HomePage() {
       if (playlistOverride === true) query.set("playlist", "1");
       if (playlistOverride === false) query.set("playlist", "0");
 
-      let res = await fetch(buildApiUrl(`/api/info?${query.toString()}`));
+      let res = savedCookiesTxt
+        ? await fetch(buildApiUrl("/api/info"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url: targetLink,
+              playlist: playlistOverride,
+              cookiesText: savedCookiesTxt,
+            }),
+          })
+        : await fetch(buildApiUrl(`/api/info?${query.toString()}`));
       let rawText = await res.text();
       let data = parseJsonSafe(rawText);
 
@@ -361,7 +404,10 @@ export default function HomePage() {
             data = parseJsonSafe(rawText);
           }
         } catch {
-          // Local engine not running on this device; keep cloud error message
+          // Local engine not reachable; open Engine Settings so user can upload cookies.txt
+          if (!savedCookiesTxt) {
+            setShowEngineModal(true);
+          }
         }
       }
 
@@ -465,6 +511,7 @@ export default function HomePage() {
           title: info.title,
           expectedTotal: chosenCount || undefined,
           playlistItems: playlistItemsParam,
+          cookiesText: savedCookiesTxt || undefined,
         }),
       });
 
@@ -573,9 +620,22 @@ export default function HomePage() {
         title: info.title,
       });
 
-      const res = await fetch(buildApiUrl(`/api/download?${params.toString()}`), {
-        signal: controller.signal,
-      });
+      const res = savedCookiesTxt
+        ? await fetch(buildApiUrl("/api/download"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url: targetUrl,
+              mode: targetMode,
+              quality,
+              title: info.title,
+              cookiesText: savedCookiesTxt,
+            }),
+            signal: controller.signal,
+          })
+        : await fetch(buildApiUrl(`/api/download?${params.toString()}`), {
+            signal: controller.signal,
+          });
       if (!res.ok) {
         if (res.status === 413) {
           throw new Error(
@@ -697,6 +757,11 @@ export default function HomePage() {
               />
               <Server className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
               <span>{engineLabel}</span>
+              {savedCookiesTxt && (
+                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                  Cookies
+                </span>
+              )}
             </button>
 
             <Link
@@ -710,13 +775,13 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Collapsible Engine Connection Drawer */}
+        {/* Collapsible Engine & Cloud Cookies Drawer */}
         {showEngineModal && (
           <div className="border-t border-white/[0.08] bg-zinc-950/95 px-4 py-4 backdrop-blur-xl sm:px-6">
-            <form onSubmit={handleSaveEngineUrl} className="mx-auto max-w-2xl space-y-3">
+            <div className="mx-auto max-w-2xl space-y-4">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-bold text-white">
-                  Backend Download Engine (Split Hosting / Tunnel)
+                  Live Cloud Settings (YouTube Cookies &amp; Custom Engine)
                 </p>
                 <button
                   type="button"
@@ -726,27 +791,67 @@ export default function HomePage() {
                   Close
                 </button>
               </div>
-              <p className="text-xs leading-relaxed text-zinc-400">
-                To unlock full HD/4K downloads and playlists on Vercel from any device, run{" "}
-                <code className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">npm run tunnel</code>{" "}
-                locally (or deploy Docker on Railway/Render/VPS) and paste the HTTPS URL below:
-              </p>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="text"
-                  value={engineInput}
-                  onChange={(e) => setEngineInput(e.target.value)}
-                  placeholder="https://your-tunnel-or-docker-api.trycloudflare.com (leave empty for default)"
-                  className="flex-1 rounded-xl border border-white/15 bg-zinc-900 px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-indigo-500"
-                >
-                  Save Engine
-                </button>
+
+              {/* 1-Click cookies.txt Upload for Vercel / Cloud Servers */}
+              <div className="rounded-xl border border-white/10 bg-zinc-900/80 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <p className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
+                      <KeyRound className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                      <span>1. Fix YouTube Cloud IP Block (`cookies.txt`)</span>
+                    </p>
+                    <p className="text-[11px] text-zinc-400">
+                      Export YouTube cookies using a &ldquo;Get cookies.txt LOCALLY&rdquo; browser
+                      extension and upload here (stored only in your browser).
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-emerald-500">
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{savedCookiesTxt ? "Replace cookies.txt" : "Upload cookies.txt"}</span>
+                      <input
+                        type="file"
+                        accept=".txt,text/plain"
+                        onChange={(e) => void handleCookiesFileUpload(e)}
+                        className="hidden"
+                      />
+                    </label>
+                    {savedCookiesTxt && (
+                      <button
+                        type="button"
+                        onClick={handleClearCookies}
+                        className="rounded-lg border border-white/15 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/10"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
-            </form>
+
+              {/* Optional Custom Docker / Tunnel Engine URL */}
+              <form onSubmit={handleSaveEngineUrl} className="space-y-2">
+                <p className="text-xs font-semibold text-zinc-300">
+                  2. Optional Dedicated Backend URL (for &gt;4.5 MB HD videos &amp; full playlists)
+                </p>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={engineInput}
+                    onChange={(e) => setEngineInput(e.target.value)}
+                    placeholder="https://your-docker-server-or-tunnel.com (leave empty for default)"
+                    className="flex-1 rounded-xl border border-white/15 bg-zinc-900 px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-indigo-500"
+                  >
+                    Save Engine
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         )}
       </header>

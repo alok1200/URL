@@ -7,6 +7,7 @@ import {
   buildCorsHeaders,
   checkRateLimit,
   getClientIp,
+  validateCookiesText,
   validateQuality,
   validateSafeUrl,
   verifyCaptchaToken,
@@ -22,7 +23,17 @@ export function OPTIONS(request: Request) {
   return new NextResponse(null, { status: 204, headers: buildCorsHeaders(request) });
 }
 
-export async function GET(request: Request) {
+async function handleDownloadRequest(
+  request: Request,
+  params: {
+    rawUrl: string;
+    modeParam: string;
+    qualityParam?: string | null;
+    titleHint?: string;
+    captchaToken?: string | null;
+    rawCookiesText?: string | null;
+  },
+) {
   const cors = buildCorsHeaders(request);
   const ip = getClientIp(request);
   if (!checkRateLimit(ip)) {
@@ -32,35 +43,37 @@ export async function GET(request: Request) {
     );
   }
 
-  const { searchParams } = new URL(request.url);
-  const rawUrl = searchParams.get("url") || "";
-  const modeParam = (searchParams.get("mode") || "video").toLowerCase();
-  const qualityParam = searchParams.get("quality");
-  const titleHint = searchParams.get("title") || undefined;
-  const captchaToken = searchParams.get("captcha");
-
-  if (modeParam !== "video" && modeParam !== "audio" && modeParam !== "direct") {
+  const modeNorm = (params.modeParam || "video").toLowerCase();
+  if (modeNorm !== "video" && modeNorm !== "audio" && modeNorm !== "direct") {
     return NextResponse.json(
       { error: "Invalid mode. Choose video, audio, or direct." },
       { status: 400, headers: cors },
     );
   }
-  const mode = modeParam as DownloadMode;
+  const mode = modeNorm as DownloadMode;
 
-  const captchaOk = await verifyCaptchaToken(captchaToken);
+  const captchaOk = await verifyCaptchaToken(params.captchaToken);
   if (!captchaOk) {
     return NextResponse.json({ error: "CAPTCHA verification failed." }, { status: 403, headers: cors });
   }
 
-  const urlCheck = await validateSafeUrl(rawUrl);
+  const urlCheck = await validateSafeUrl(params.rawUrl);
   if (!urlCheck.valid || !urlCheck.url) {
     return NextResponse.json({ error: urlCheck.error || "Invalid link." }, { status: 400, headers: cors });
   }
 
-  const qualityCheck = validateQuality(mode, qualityParam);
+  const qualityCheck = validateQuality(mode, params.qualityParam);
   if (!qualityCheck.valid) {
     return NextResponse.json(
       { error: qualityCheck.error || "Invalid quality." },
+      { status: 400, headers: cors },
+    );
+  }
+
+  const cookieCheck = validateCookiesText(params.rawCookiesText);
+  if (!cookieCheck.valid) {
+    return NextResponse.json(
+      { error: cookieCheck.error || "Invalid cookies.txt." },
       { status: 400, headers: cors },
     );
   }
@@ -88,7 +101,8 @@ export async function GET(request: Request) {
       mode,
       height: qualityCheck.height,
       audioBitrate: qualityCheck.audioBitrate,
-      titleHint,
+      titleHint: params.titleHint,
+      cookiesText: cookieCheck.cookiesText,
       signal: request.signal,
     });
     cleanupFile = prepared.cleanup;
@@ -119,4 +133,41 @@ export async function GET(request: Request) {
     const message = err instanceof Error ? err.message : "Download failed.";
     return NextResponse.json({ error: message }, { status: 422, headers: cors });
   }
+}
+
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  return handleDownloadRequest(request, {
+    rawUrl: searchParams.get("url") || "",
+    modeParam: searchParams.get("mode") || "video",
+    qualityParam: searchParams.get("quality"),
+    titleHint: searchParams.get("title") || undefined,
+    captchaToken: searchParams.get("captcha"),
+  });
+}
+
+export async function POST(request: Request) {
+  const cors = buildCorsHeaders(request);
+  let body: {
+    url?: string;
+    mode?: string;
+    quality?: string;
+    title?: string;
+    captcha?: string;
+    cookiesText?: string;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400, headers: cors });
+  }
+
+  return handleDownloadRequest(request, {
+    rawUrl: body.url || "",
+    modeParam: body.mode || "video",
+    qualityParam: body.quality,
+    titleHint: body.title,
+    captchaToken: body.captcha,
+    rawCookiesText: body.cookiesText,
+  });
 }
