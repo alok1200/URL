@@ -68,21 +68,7 @@ function sweepExpiredJobs(): void {
   }
 }
 
-const IGNORED_TEMP_SUFFIXES = [
-  ".part",
-  ".ytdl",
-  ".temp",
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".webp",
-  ".json",
-];
-
-function isCompletedMediaFile(filename: string): boolean {
-  const lower = filename.toLowerCase();
-  return !IGNORED_TEMP_SUFFIXES.some((s) => lower.endsWith(s));
-}
+const COMPLETION_PREFIX = "[linkdrop-file] ";
 
 export async function startPlaylistJob(params: {
   url: string;
@@ -153,12 +139,29 @@ export async function startPlaylistJob(params: {
       }
 
       const bins = await resolveRuntimeBinaries();
+      const completedPaths = new Set<string>();
       const outTemplate = path.join(
         tracksDir,
         "%(playlist_index)04d - %(title).90B [%(id)s].%(ext)s",
       );
 
       const parseProgressLine = (line: string) => {
+        if (line.startsWith(COMPLETION_PREFIX)) {
+          try {
+            const filePath: unknown = JSON.parse(line.slice(COMPLETION_PREFIX.length));
+            if (typeof filePath === "string" && path.dirname(filePath) === tracksDir) {
+              completedPaths.add(filePath);
+              job.completedFiles = completedPaths.size;
+              job.currentItem = job.totalItems > 0
+                ? Math.min(job.totalItems, completedPaths.size + 1)
+                : completedPaths.size + 1;
+            }
+          } catch {
+            // A malformed progress line does not describe a completed file.
+          }
+          return;
+        }
+
         const destMatch = line.match(/\[download\]\s+Destination:\s+(.+)$/i);
         if (destMatch?.[1]) {
           const base = path.basename(destMatch[1].trim());
@@ -186,6 +189,9 @@ export async function startPlaylistJob(params: {
         ...buildBaseYtdlpArgs(bins, forceIpv4, customCookiesPath),
         "--yes-playlist",
         "--ignore-errors",
+        "--no-simulate",
+        "--print",
+        `after_move:${COMPLETION_PREFIX}%(filepath)j`,
         "--newline",
         "--progress",
         ...(itemsCsv ? ["--playlist-items", itemsCsv] : []),
@@ -198,77 +204,57 @@ export async function startPlaylistJob(params: {
         params.url,
       ];
 
-      // Poll completed files in tracksDir every 700ms so parallel workers report accurate progress
-      const dirWatcher = setInterval(() => {
-        fs.readdir(tracksDir)
-          .then((files) => {
-            const doneCount = files.filter(isCompletedMediaFile).length;
-            job.completedFiles = doneCount;
-            if (job.totalItems > 0) {
-              job.currentItem = Math.min(job.totalItems, doneCount + 1);
-            } else {
-              job.currentItem = doneCount + 1;
-            }
-          })
-          .catch(() => {});
-      }, 700);
-
       let lastStderr = "";
-      try {
-        const parsedIndices = params.playlistItems
-          ? params.playlistItems.split(",").filter(Boolean)
-          : [];
+      const parsedIndices = params.playlistItems
+        ? params.playlistItems.split(",").filter(Boolean)
+        : [];
 
-        // Partition tracks across up to 3 parallel yt-dlp workers for 3x faster playlist downloads
-        if (parsedIndices.length >= 2) {
-          const workerCount = Math.min(3, parsedIndices.length);
-          const buckets: string[][] = Array.from({ length: workerCount }, () => []);
-          parsedIndices.forEach((idx, pos) => {
-            buckets[pos % workerCount].push(idx);
-          });
+      // Partition tracks across up to 3 parallel yt-dlp workers for 3x faster playlist downloads
+      if (parsedIndices.length >= 2) {
+        const workerCount = Math.min(3, parsedIndices.length);
+        const buckets: string[][] = Array.from({ length: workerCount }, () => []);
+        parsedIndices.forEach((idx, pos) => {
+          buckets[pos % workerCount].push(idx);
+        });
 
-          const results = await Promise.all(
-            buckets.map((bucket) =>
-              runBinary(bins.ytdlpPath, buildWorkerArgs(true, bucket.join(",")), {
-                timeoutMs: DOWNLOAD_TIMEOUT_MS,
-                signal: abortController.signal,
-                extraPathDir: bins.extraPathDir,
-                captureStdout: false,
-                onLine: parseProgressLine,
-              }),
-            ),
+        const results = await Promise.all(
+          buckets.map((bucket) =>
+            runBinary(bins.ytdlpPath, buildWorkerArgs(true, bucket.join(",")), {
+              timeoutMs: DOWNLOAD_TIMEOUT_MS,
+              signal: abortController.signal,
+              extraPathDir: bins.extraPathDir,
+              captureStdout: false,
+              onLine: parseProgressLine,
+            }),
+          ),
+        );
+        lastStderr = results.map((r) => r.stderr).join("\n");
+      } else {
+        for (const forceIpv4 of [true, false]) {
+          const run = await runBinary(
+            bins.ytdlpPath,
+            buildWorkerArgs(forceIpv4, params.playlistItems),
+            {
+              timeoutMs: DOWNLOAD_TIMEOUT_MS,
+              signal: abortController.signal,
+              extraPathDir: bins.extraPathDir,
+              captureStdout: false,
+              onLine: parseProgressLine,
+            },
           );
-          lastStderr = results.map((r) => r.stderr).join("\n");
-        } else {
-          for (const forceIpv4 of [true, false]) {
-            const run = await runBinary(
-              bins.ytdlpPath,
-              buildWorkerArgs(forceIpv4, params.playlistItems),
-              {
-                timeoutMs: DOWNLOAD_TIMEOUT_MS,
-                signal: abortController.signal,
-                extraPathDir: bins.extraPathDir,
-                captureStdout: false,
-                onLine: parseProgressLine,
-              },
-            );
-            lastStderr = run.stderr;
+          lastStderr = run.stderr;
 
-            const existing = (await fs.readdir(tracksDir)).filter(isCompletedMediaFile);
-            if (existing.length > 0 || run.code === 0) {
-              break;
-            }
+          if (completedPaths.size > 0 || run.code === 0) {
+            break;
           }
         }
-      } finally {
-        clearInterval(dirWatcher);
       }
 
       if (customCookiesPath) {
         await fs.rm(customCookiesPath, { force: true }).catch(() => {});
       }
 
-      const rawFiles = (await fs.readdir(tracksDir)).filter(isCompletedMediaFile).sort();
+      const rawFiles = [...completedPaths].map((filePath) => path.basename(filePath)).sort();
       if (rawFiles.length === 0) {
         throw new Error(mapYtdlpError(lastStderr));
       }
@@ -298,6 +284,12 @@ export async function startPlaylistJob(params: {
       job.state = "ready";
       job.currentTitle = `Ready (${rawFiles.length} ${rawFiles.length === 1 ? "file" : "files"})`;
       job.finishedAt = Date.now();
+      if (job.totalItems > rawFiles.length) {
+        job.error = `${rawFiles.length} of ${job.totalItems} selected tracks were available. The ZIP contains the completed tracks.`;
+      }
+      setTimeout(() => {
+        if (getStore().delete(jobId)) void cleanup();
+      }, JOB_RETENTION_MS).unref();
     } catch (err) {
       if (abortController.signal.aborted) {
         job.state = "cancelled";
@@ -335,24 +327,17 @@ export function getPlaylistJobSnapshot(jobId: string): PlaylistJobSnapshot | nul
 }
 
 export function getReadyPlaylistFile(jobId: string): {
-  zipPath: string;
+  filePath: string;
   filename: string;
   size: number;
-  scheduleCleanup: () => void;
 } | null {
+  sweepExpiredJobs();
   const job = getStore().get(jobId);
   if (!job || job.state !== "ready") return null;
   return {
-    zipPath: job.zipPath,
+    filePath: job.zipPath,
     filename: job.filename,
     size: job.size,
-    scheduleCleanup: () => {
-      // Keep ZIP for 3 minutes after transfer finishes so Save Again works, then remove
-      setTimeout(() => {
-        getStore().delete(jobId);
-        void job.cleanup();
-      }, 3 * 60 * 1000).unref();
-    },
   };
 }
 

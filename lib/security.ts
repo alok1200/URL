@@ -1,5 +1,6 @@
 import dns from "node:dns/promises";
 import net from "node:net";
+import { isYouTubeMediaUrl } from "./youtube";
 
 export type DownloadMode = "video" | "audio" | "direct";
 export type AudioBitrate = "320" | "256" | "192" | "128";
@@ -126,6 +127,9 @@ export function validateUrlSyntax(raw: string): { valid: boolean; url?: string; 
 export async function validateSafeUrl(raw: string): Promise<{ valid: boolean; url?: string; error?: string }> {
   const syntax = validateUrlSyntax(raw);
   if (!syntax.valid || !syntax.url) return syntax;
+  if (process.env.LINKDROP_YOUTUBE_ONLY === "1" && !isYouTubeMediaUrl(syntax.url)) {
+    return { valid: false, error: "This download server supports YouTube videos and playlists." };
+  }
 
   const host = new URL(syntax.url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (net.isIP(host)) {
@@ -327,6 +331,9 @@ export function validateCookiesText(raw?: string | null): {
   error?: string;
 } {
   if (!raw || !raw.trim()) return { valid: true };
+  if (process.env.LINKDROP_YOUTUBE_ONLY === "1") {
+    return { valid: false, error: "This download server accepts public YouTube links." };
+  }
   if (raw.length > 262_144 || raw.includes("\0")) {
     return { valid: false, error: "Cookies file is invalid or exceeds 256 KB." };
   }
@@ -351,10 +358,10 @@ export function buildCorsHeaders(request?: Request): Record<string, string> {
   const allowOrigin = configured === "*" && reqOrigin ? reqOrigin : configured;
   return {
     "Access-Control-Allow-Origin": allowOrigin,
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Range",
     "Access-Control-Allow-Private-Network": "true",
-    "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type",
+    "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type, Accept-Ranges, Content-Range, X-LinkDrop-File-Size",
     Vary: "Origin",
   };
 }

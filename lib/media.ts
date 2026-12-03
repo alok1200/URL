@@ -207,6 +207,7 @@ export async function resolveRuntimeBinaries(): Promise<RuntimeBinaries> {
 let cachedEnvCookiesPath: string | null = null;
 
 function resolveCookiesArgs(): string[] {
+  if (process.env.LINKDROP_YOUTUBE_ONLY === "1") return [];
   const explicitFile = process.env.COOKIES_FILE?.trim();
   if (explicitFile && existsSync(explicitFile)) {
     return ["--cookies", path.resolve(explicitFile)];
@@ -304,6 +305,7 @@ export function buildBaseYtdlpArgs(
   customCookiesPath?: string,
 ): string[] {
   const args: string[] = [
+    ...(process.env.LINKDROP_YOUTUBE_ONLY === "1" ? ["--ignore-config"] : []),
     "--no-warnings",
     "--socket-timeout",
     "10",
@@ -405,7 +407,7 @@ export function mapYtdlpError(stderr: string): string {
     return "DRM-protected content cannot be downloaded.";
   }
   if (lower.includes("confirm you’re not a bot") || lower.includes("confirm you're not a bot")) {
-    return "YouTube blocked this cloud server's IP (datacenter bot check). Open LinkDrop on your local computer/VPS or configure COOKIES_BASE64 / PROXY_URL.";
+    return "YouTube blocked this cloud server with an anti-bot verification check ('Sign in to confirm you’re not a bot'). Run LinkDrop locally (http://localhost:3005) or set COOKIES_BASE64 in your server environment.";
   }
   if (
     lower.includes("private video") ||
@@ -454,7 +456,7 @@ export function runBinary(
 
     let stdout = "";
     let stderr = "";
-    let lineBuf = "";
+    const lineBuffers = { stdout: "", stderr: "" };
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout>;
 
@@ -475,11 +477,10 @@ export function runBinary(
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const emitLines = (chunk: string) => {
+    const emitLines = (source: keyof typeof lineBuffers, chunk: string) => {
       if (!options.onLine) return;
-      lineBuf += chunk;
-      const parts = lineBuf.split(/\r\n|\n|\r/);
-      lineBuf = parts.pop() || "";
+      const parts = (lineBuffers[source] + chunk).split(/\r\n|\n|\r/);
+      lineBuffers[source] = parts.pop() || "";
       for (const line of parts) {
         const trimmed = line.trim();
         if (trimmed) options.onLine(trimmed);
@@ -493,12 +494,12 @@ export function runBinary(
       if (captureStdout) {
         stdout += d;
       }
-      emitLines(d);
+      emitLines("stdout", d);
     });
     child.stderr.on("data", (d: string) => {
       resetInactivityTimer();
       stderr = (stderr + d).slice(-16384);
-      emitLines(d);
+      emitLines("stderr", d);
     });
 
     child.on("error", (err) => {
@@ -510,8 +511,8 @@ export function runBinary(
     child.on("close", (code) => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
-      if (lineBuf.trim() && options.onLine) {
-        options.onLine(lineBuf.trim());
+      for (const buffer of Object.values(lineBuffers)) {
+        if (buffer.trim()) options.onLine?.(buffer.trim());
       }
       if (timedOut) {
         reject(new Error("Timed out due to inactivity from the media source."));
@@ -1153,6 +1154,8 @@ export function buildFormatSelectionArgs(
     "-S",
     sortOrder,
     "--merge-output-format",
+    "mp4",
+    "--remux-video",
     "mp4",
     "--postprocessor-args",
     "Merger+ffmpeg:-movflags +faststart",

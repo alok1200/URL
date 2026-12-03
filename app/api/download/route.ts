@@ -16,6 +16,7 @@ import {
   type DownloadMode,
 } from "@/lib/security";
 import { prepareMediaDownload, type PreparedDownload } from "@/lib/media";
+import { serveReadyFile } from "@/lib/ready-file";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,6 +32,7 @@ const globalDownloads = globalThis as unknown as {
 if (!globalDownloads.__linkdropReadyDownloads) {
   globalDownloads.__linkdropReadyDownloads = new Map<string, StoredReadyFile>();
 }
+const READY_FILE_RETENTION_MS = 10 * 60 * 1000;
 
 function getReadyStore(): Map<string, StoredReadyFile> {
   const store = globalDownloads.__linkdropReadyDownloads!;
@@ -148,10 +150,14 @@ async function handleDownloadRequest(
     if (params.prepareOnly) {
       releaseSlot();
       const token = crypto.randomUUID();
-      getReadyStore().set(token, {
+      const store = getReadyStore();
+      store.set(token, {
         ...prepared,
-        expiresAt: Date.now() + 5 * 60 * 1000,
+        expiresAt: Date.now() + READY_FILE_RETENTION_MS,
       });
+      setTimeout(() => {
+        if (store.delete(token)) void prepared.cleanup();
+      }, READY_FILE_RETENTION_MS).unref();
       return NextResponse.json(
         {
           token,
@@ -193,44 +199,11 @@ async function handleDownloadRequest(
 }
 
 export async function GET(request: Request) {
-  const cors = buildCorsHeaders(request);
   const { searchParams } = new URL(request.url);
   const token = searchParams.get("token");
 
   if (token) {
-    const store = getReadyStore();
-    const item = store.get(token);
-    if (!item || !fs.existsSync(item.filePath)) {
-      return NextResponse.json(
-        { error: "Prepared file expired or was already cleaned up." },
-        { status: 404, headers: cors },
-      );
-    }
-
-    const fileStream = fs.createReadStream(item.filePath);
-    fileStream.once("close", () => {
-      // Keep file for 2 minutes after transfer so Save Again works instantly, then delete
-      setTimeout(() => {
-        store.delete(token);
-        void item.cleanup();
-      }, 2 * 60 * 1000).unref();
-    });
-    request.signal.addEventListener("abort", () => {
-      fileStream.destroy();
-    });
-
-    const webStream = Readable.toWeb(fileStream) as unknown as ReadableStream<Uint8Array>;
-    return new Response(webStream, {
-      status: 200,
-      headers: {
-        "Content-Type": item.contentType,
-        "Content-Length": String(item.size),
-        "Content-Disposition": buildContentDisposition(item.filename),
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        ...cors,
-      },
-    });
+    return serveReadyFile(request, getReadyStore().get(token) ?? null);
   }
 
   return handleDownloadRequest(request, {
@@ -242,6 +215,11 @@ export async function GET(request: Request) {
     clipStart: searchParams.get("clipStart"),
     clipEnd: searchParams.get("clipEnd"),
   });
+}
+
+export async function HEAD(request: Request) {
+  const token = new URL(request.url).searchParams.get("token");
+  return serveReadyFile(request, token ? getReadyStore().get(token) ?? null : null);
 }
 
 export async function POST(request: Request) {
