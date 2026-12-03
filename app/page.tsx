@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { isYouTubeMediaUrl } from "@/lib/youtube";
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -11,7 +12,6 @@ import {
   ChevronUp,
   ClipboardPaste,
   Clock,
-  Copy,
   Disc3,
   Download,
   Film,
@@ -19,7 +19,6 @@ import {
   Globe,
   History,
   Image as ImageIcon,
-  KeyRound,
   Link2,
   ListVideo,
   Loader2,
@@ -27,12 +26,10 @@ import {
   Play,
   Scissors,
   Search,
-  Server,
   ShieldCheck,
   Sparkles,
   Trash2,
   Tv,
-  Upload,
   X,
 } from "lucide-react";
 
@@ -139,9 +136,29 @@ const AUDIO_TIER_META: Record<"320" | "256" | "192" | "128", { title: string; su
 };
 
 const ENV_API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
-const STORAGE_API_KEY = "linkdrop_custom_api_base";
-const STORAGE_COOKIES_KEY = "linkdrop_cookies_txt";
+const YOUTUBE_API_BASE = (process.env.NEXT_PUBLIC_YOUTUBE_API_BASE_URL || "").trim().replace(/\/+$/, "");
 const STORAGE_HISTORY_KEY = "linkdrop_recent_history";
+
+async function getApiBase(mediaUrl: string, signal?: AbortSignal): Promise<string> {
+  if (!isYouTubeMediaUrl(mediaUrl)) return ENV_API_BASE;
+  const timeout = AbortSignal.timeout(5000);
+  const response = await fetch("/api/backend", { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  if (!response.ok) {
+    throw new Error("The YouTube download server is temporarily unavailable. Try again in a moment.");
+  }
+  const config = await response.json() as { youtubeApiBase: string | null };
+  return config.youtubeApiBase ?? (YOUTUBE_API_BASE || ENV_API_BASE);
+}
+
+async function verifyPreparedFile(href: string, size: number, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(15000);
+  const response = await fetch(href, { method: "HEAD", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  const fileSize = response.headers.get("X-LinkDrop-File-Size") ?? response.headers.get("Content-Length");
+  if (!response.ok || !response.headers.get("Content-Disposition") ||
+      size <= 0 || Number(fileSize) !== size) {
+    throw new Error("The prepared file could not be verified. Start the download again.");
+  }
+}
 
 function parseJsonSafe(rawText: string): Record<string, unknown> | null {
   if (!rawText) return null;
@@ -150,15 +167,6 @@ function parseJsonSafe(rawText: string): Record<string, unknown> | null {
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
-  }
-}
-
-function isValidEngineUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return u.protocol === "https:" || (u.protocol === "http:" && u.hostname === "localhost");
-  } catch {
-    return false;
   }
 }
 
@@ -180,16 +188,9 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [pasted, setPasted] = useState(false);
-  const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [showTracks, setShowTracks] = useState(true);
-  const [showEngineModal, setShowEngineModal] = useState(false);
 
-  const [apiBase, setApiBase] = useState<string>(ENV_API_BASE);
-  const [engineInput, setEngineInput] = useState<string>(ENV_API_BASE);
-  const [savedCookiesTxt, setSavedCookiesTxt] = useState<string>("");
   const [recentHistory, setRecentHistory] = useState<RecentHistoryItem[]>([]);
-  const [engineLabel, setEngineLabel] = useState<string>("Studio Engine");
-  const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [isServerlessBackend, setIsServerlessBackend] = useState(false);
 
   const [error, setError] = useState("");
@@ -202,65 +203,26 @@ export default function HomePage() {
   } | null>(null);
 
   const downloadAbortRef = useRef<AbortController | null>(null);
-  const activePlaylistJobRef = useRef<string | null>(null);
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activePlaylistJobRef = useRef<{ id: string; apiBase: string } | null>(null);
 
-  const buildApiUrl = useCallback(
-    (path: string, baseOverride?: string) => {
-      const base = (baseOverride !== undefined ? baseOverride : apiBase).replace(/\/+$/, "");
-      return `${base}${path}`;
-    },
-    [apiBase],
-  );
-
-  const probeBackend = useCallback(async (candidateBase: string): Promise<HealthResponse | null> => {
-    try {
-      const target = `${candidateBase.replace(/\/+$/, "")}/api/health`;
-      const res = await fetch(target, { signal: AbortSignal.timeout(5000) });
-      if (!res.ok) return null;
-      return (await res.json()) as HealthResponse;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  /**
-   * Resilient API fetch: retries once on transient tunnel hiccups, and if a saved
-   * tunnel engine is offline, automatically clears it and falls back to same-origin.
-   */
-  const fetchWithFailover = useCallback(
-    async (path: string, init?: RequestInit): Promise<Response> => {
+  const fetchApi = useCallback(
+    async (path: string, apiBase: string, init?: RequestInit): Promise<Response> => {
       try {
-        return await fetch(buildApiUrl(path), init);
+        return await fetch(`${apiBase}${path}`, init);
       } catch (firstErr) {
-        if (init?.signal?.aborted) throw firstErr;
-        // Retry once after 900ms in case cloudflared re-established an edge stream
-        await new Promise((r) => setTimeout(r, 900));
+        if (init?.signal?.aborted || init?.method === "POST") throw firstErr;
+        await new Promise((r) => setTimeout(r, 700));
         try {
-          return await fetch(buildApiUrl(path), init);
-        } catch (secondErr) {
-          if (apiBase && !init?.signal?.aborted) {
-            const alive = await probeBackend(apiBase);
-            if (!alive) {
-              if (typeof window !== "undefined") {
-                localStorage.removeItem(STORAGE_API_KEY);
-              }
-              setApiBase("");
-              setEngineInput("");
-              const originH = await probeBackend("");
-              setEngineReady(originH?.status === "ok");
-              setIsServerlessBackend(Boolean(originH?.serverless));
-              setEngineLabel(originH?.serverless ? "Vercel Serverless" : "Studio Engine");
-              return await fetch(path, init);
-            }
+          return await fetch(`${apiBase}${path}`, init);
+        } catch (retryError) {
+          if (apiBase !== ENV_API_BASE && !init?.signal?.aborted) {
+            throw new Error("The YouTube download server is temporarily unavailable. Please try again later.");
           }
-          throw new Error(
-            "Network connection interrupted while reaching the download server. Please click Fetch again.",
-          );
+          throw retryError;
         }
       }
     },
-    [apiBase, buildApiUrl, probeBackend],
+    [],
   );
 
   const recordHistory = useCallback((targetLink: string, media: MediaInfoResponse) => {
@@ -290,189 +252,44 @@ export default function HomePage() {
   useEffect(() => {
     let active = true;
 
-    async function initEngine() {
-      if (typeof window !== "undefined") {
-        const storedCookies = localStorage.getItem(STORAGE_COOKIES_KEY) || "";
-        if (storedCookies) setSavedCookiesTxt(storedCookies);
-
-        try {
-          const rawHist = localStorage.getItem(STORAGE_HISTORY_KEY);
-          if (rawHist) {
-            const parsedHist = JSON.parse(rawHist) as RecentHistoryItem[];
-            if (Array.isArray(parsedHist)) setRecentHistory(parsedHist.slice(0, 6));
-          }
-        } catch {
-          // Ignore malformed history
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.removeItem("linkdrop_custom_api_base");
+        const rawHist = localStorage.getItem(STORAGE_HISTORY_KEY);
+        if (rawHist) {
+          const parsedHist = JSON.parse(rawHist) as RecentHistoryItem[];
+          if (Array.isArray(parsedHist)) setRecentHistory(parsedHist.slice(0, 6));
         }
-
-        // Auto-bind `?engine=https://...` shareable URL parameter on Vercel/mobile
-        const urlParams = new URLSearchParams(window.location.search);
-        const queryEngine = (urlParams.get("engine") || "").trim().replace(/\/+$/, "");
-        if (queryEngine && isValidEngineUrl(queryEngine)) {
-          const qHealth = await probeBackend(queryEngine);
-          if (!active) return;
-          if (qHealth?.status === "ok") {
-            localStorage.setItem(STORAGE_API_KEY, queryEngine);
-            urlParams.delete("engine");
-            const cleanSearch = urlParams.toString();
-            const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}`;
-            window.history.replaceState({}, "", cleanUrl);
-            setApiBase(queryEngine);
-            setEngineInput(queryEngine);
-            setEngineReady(true);
-            setIsServerlessBackend(Boolean(qHealth.serverless));
-            setEngineLabel(
-              queryEngine.includes("localhost") ? "Local Engine Active" : "Connected Engine",
-            );
-            return;
-          }
-        }
+      } catch {
+        // Ignore malformed history
       }
-
-      const isLocalOrigin =
-        typeof window !== "undefined" &&
-        (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-      const saved =
-        typeof window !== "undefined" ? (localStorage.getItem(STORAGE_API_KEY) || "").trim() : "";
-      const preferred = saved || (!isLocalOrigin ? ENV_API_BASE : "");
-
-      if (preferred) {
-        const health = await probeBackend(preferred);
-        if (!active) return;
-        if (health?.status === "ok") {
-          setApiBase(preferred);
-          setEngineInput(preferred);
-          setEngineReady(true);
-          setIsServerlessBackend(Boolean(health.serverless));
-          setEngineLabel(
-            preferred.includes("localhost") ? "Local Engine Active" : "Connected Engine",
-          );
-          return;
-        }
-      }
-
-      const originHealth = await probeBackend("");
-      if (!active) return;
-
-      if (
-        originHealth?.serverless &&
-        typeof window !== "undefined" &&
-        window.location.hostname !== "localhost"
-      ) {
-        const localHealth = await probeBackend("http://localhost:3005");
-        if (!active) return;
-        if (localHealth?.status === "ok") {
-          setApiBase("http://localhost:3005");
-          setEngineInput("http://localhost:3005");
-          setEngineReady(true);
-          setIsServerlessBackend(false);
-          setEngineLabel("Local Engine Active");
-          return;
-        }
-      }
-
-      setApiBase("");
-      setEngineReady(originHealth?.status === "ok");
-      setIsServerlessBackend(Boolean(originHealth?.serverless));
-      setEngineLabel(originHealth?.serverless ? "Vercel Serverless" : "Studio Engine");
     }
 
-    void initEngine();
+    fetch(`${ENV_API_BASE}/api/health`, { signal: AbortSignal.timeout(5000) })
+      .then((res) => (res.ok ? (res.json() as Promise<HealthResponse>) : null))
+      .then((health) => {
+        if (active && health) {
+          setIsServerlessBackend(Boolean(health.serverless));
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
     };
-  }, [probeBackend]);
+  }, []);
 
   useEffect(() => {
     return () => {
       if (readyFile?.isObjectUrl && readyFile.downloadHref) {
         URL.revokeObjectURL(readyFile.downloadHref);
       }
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-      }
     };
   }, [readyFile]);
-
-  async function handleSaveEngineUrl(e: React.FormEvent) {
-    e.preventDefault();
-    const cleaned = engineInput.trim().replace(/\/+$/, "");
-    if (!cleaned) {
-      localStorage.removeItem(STORAGE_API_KEY);
-      setApiBase(ENV_API_BASE);
-      const h = await probeBackend(ENV_API_BASE);
-      setEngineReady(h?.status === "ok");
-      setIsServerlessBackend(Boolean(h?.serverless));
-      setEngineLabel(h?.serverless ? "Vercel Serverless" : "Studio Engine");
-      setShowEngineModal(false);
-      return;
-    }
-
-    const health = await probeBackend(cleaned);
-    if (!health || health.status !== "ok") {
-      setError(`Could not reach LinkDrop engine at ${cleaned}/api/health.`);
-      return;
-    }
-
-    localStorage.setItem(STORAGE_API_KEY, cleaned);
-    setApiBase(cleaned);
-    setEngineReady(true);
-    setIsServerlessBackend(Boolean(health.serverless));
-    setEngineLabel(cleaned.includes("localhost") ? "Local Engine Active" : "Connected Engine");
-    setError("");
-    setShowEngineModal(false);
-  }
-
-  async function handleCopyShareableVercelLink() {
-    const targetEngine = (engineInput || apiBase).trim().replace(/\/+$/, "");
-    if (!targetEngine) return;
-    const shareBase =
-      typeof window !== "undefined" && window.location.hostname.includes("vercel.app")
-        ? window.location.origin
-        : "https://url-liart-xi.vercel.app";
-    const shareLink = `${shareBase}/?engine=${encodeURIComponent(targetEngine)}`;
-    try {
-      await navigator.clipboard.writeText(shareLink);
-      setCopiedShareLink(true);
-      setTimeout(() => setCopiedShareLink(false), 2000);
-    } catch {
-      // Ignore clipboard errors
-    }
-  }
-
-  async function handleCookiesFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 262_144) {
-      setError("cookies.txt must be smaller than 256 KB.");
-      return;
-    }
-    const text = await file.text();
-    if (!text.includes("\t")) {
-      setError("Invalid cookies.txt file. Export cookies in Netscape format.");
-      return;
-    }
-    localStorage.setItem(STORAGE_COOKIES_KEY, text);
-    setSavedCookiesTxt(text);
-    setError("");
-    e.target.value = "";
-  }
-
-  function handleClearCookies() {
-    localStorage.removeItem(STORAGE_COOKIES_KEY);
-    setSavedCookiesTxt("");
-  }
 
   function clearHistory() {
     localStorage.removeItem(STORAGE_HISTORY_KEY);
     setRecentHistory([]);
-  }
-
-  function stopPolling() {
-    if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
   }
 
   function clearReadyFile() {
@@ -485,15 +302,14 @@ export default function HomePage() {
   async function handleCancelDownload() {
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
-    stopPolling();
 
-    const jobId = activePlaylistJobRef.current;
+    const job = activePlaylistJobRef.current;
     activePlaylistJobRef.current = null;
     setPlaylistProgress(null);
     setDownloading(false);
 
-    if (jobId) {
-      await fetch(buildApiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`), {
+    if (job) {
+      await fetch(`${job.apiBase}/api/playlist?jobId=${encodeURIComponent(job.id)}`, {
         method: "DELETE",
       }).catch(() => {});
     }
@@ -521,46 +337,9 @@ export default function HomePage() {
       if (playlistOverride === true) query.set("playlist", "1");
       if (playlistOverride === false) query.set("playlist", "0");
 
-      let res = savedCookiesTxt
-        ? await fetchWithFailover("/api/info", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              url: targetLink,
-              playlist: playlistOverride,
-              cookiesText: savedCookiesTxt,
-            }),
-          })
-        : await fetchWithFailover(`/api/info?${query.toString()}`);
-      let rawText = await res.text();
-      let data = parseJsonSafe(rawText);
-
-      if (
-        !res.ok &&
-        !apiBase &&
-        typeof window !== "undefined" &&
-        window.location.hostname !== "localhost" &&
-        typeof data?.error === "string" &&
-        data.error.toLowerCase().includes("datacenter")
-      ) {
-        try {
-          const localRes = await fetch(`http://localhost:3005/api/info?${query.toString()}`);
-          if (localRes.ok) {
-            setApiBase("http://localhost:3005");
-            setEngineInput("http://localhost:3005");
-            setEngineReady(true);
-            setIsServerlessBackend(false);
-            setEngineLabel("Local Engine Active");
-            res = localRes;
-            rawText = await localRes.text();
-            data = parseJsonSafe(rawText);
-          }
-        } catch {
-          if (!savedCookiesTxt) {
-            setShowEngineModal(true);
-          }
-        }
-      }
+      const res = await fetchApi(`/api/info?${query.toString()}`, await getApiBase(targetLink));
+      const rawText = await res.text();
+      const data = parseJsonSafe(rawText);
 
       if (!res.ok) {
         const apiError = typeof data?.error === "string" ? data.error : "";
@@ -570,9 +349,7 @@ export default function HomePage() {
           );
         }
         if (res.status === 504) {
-          throw new Error(
-            "The serverless host timed out. Click the Engine button at the top to connect a Docker / Tunnel backend.",
-          );
+          throw new Error("The server timed out while fetching media info. Please try again.");
         }
         throw new Error(apiError || `Could not fetch media info (HTTP ${res.status}).`);
       }
@@ -644,6 +421,9 @@ export default function HomePage() {
 
     const chosenCount =
       selectedTrackIndices.length > 0 ? selectedTrackIndices.length : info.playlistCount || 0;
+    const controller = new AbortController();
+    const { signal } = controller;
+    downloadAbortRef.current = controller;
 
     setDownloading(true);
     setError("");
@@ -661,11 +441,13 @@ export default function HomePage() {
     });
 
     try {
+      let apiBase = await getApiBase(fetchedUrl, signal);
       const playlistItemsParam =
         selectedTrackIndices.length > 0 ? selectedTrackIndices.join(",") : undefined;
 
-      const startRes = await fetchWithFailover("/api/playlist", {
+      const startRes = await fetchApi("/api/playlist", apiBase, {
         method: "POST",
+        signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url: fetchedUrl,
@@ -674,7 +456,6 @@ export default function HomePage() {
           title: info.title,
           expectedTotal: chosenCount || undefined,
           playlistItems: playlistItemsParam,
-          cookiesText: savedCookiesTxt || undefined,
         }),
       });
 
@@ -689,74 +470,55 @@ export default function HomePage() {
       }
 
       const jobId = startData.jobId;
-      activePlaylistJobRef.current = jobId;
+      activePlaylistJobRef.current = { id: jobId, apiBase };
 
-      await new Promise<void>((resolve, reject) => {
-        const checkStatus = async () => {
-          try {
-            const pollRes = await fetch(
-              buildApiUrl(`/api/playlist?jobId=${encodeURIComponent(jobId)}`),
-            );
-            const pollRaw = await pollRes.text();
-            const snap = parseJsonSafe(pollRaw) as unknown as PlaylistJobProgress | null;
-            if (!pollRes.ok || !snap) {
-              stopPolling();
-              reject(
-                new Error(
-                  isServerlessBackend
-                    ? "Serverless hosts cannot persist multi-track background jobs. Connect a Local Tunnel or Docker backend in Engine Settings."
-                    : "Playlist download session ended unexpectedly.",
-                ),
-              );
-              return;
-            }
+      const statusPath = `/api/playlist?jobId=${encodeURIComponent(jobId)}`;
+      while (!signal.aborted) {
+        const pollRes = await fetchApi(statusPath, apiBase, { signal }).catch(async (error: unknown) => {
+          signal.throwIfAborted();
+          const nextBase = await getApiBase(fetchedUrl, signal);
+          if (nextBase === apiBase) throw error;
+          apiBase = nextBase;
+          activePlaylistJobRef.current = { id: jobId, apiBase };
+          return fetchApi(statusPath, apiBase, { signal });
+        });
+        const snap = parseJsonSafe(await pollRes.text()) as unknown as PlaylistJobProgress | null;
+        signal.throwIfAborted();
+        if (!pollRes.ok || !snap) {
+          throw new Error(apiBase === ENV_API_BASE && isServerlessBackend
+            ? "Serverless hosts cannot persist multi-track background jobs. Run LinkDrop locally on http://localhost:3005 for full playlists."
+            : "Playlist download session ended unexpectedly.");
+        }
 
-            setPlaylistProgress(snap);
+        setPlaylistProgress(snap);
+        if (snap.state === "error") throw new Error(snap.error || "Playlist download failed.");
+        if (snap.state === "cancelled") return;
+        if (snap.state === "ready") {
+          const fileHref = `${apiBase}/api/playlist/file?jobId=${encodeURIComponent(jobId)}`;
+          await verifyPreparedFile(fileHref, snap.size, signal);
+          signal.throwIfAborted();
+          setReadyFile({ downloadHref: fileHref, filename: snap.filename, size: snap.size, isObjectUrl: false });
+          if (snap.error) setError(snap.error);
 
-            if (snap.state === "ready") {
-              stopPolling();
-              activePlaylistJobRef.current = null;
-              const fileHref = buildApiUrl(`/api/playlist/file?jobId=${encodeURIComponent(jobId)}`);
-              setReadyFile({
-                downloadHref: fileHref,
-                filename: snap.filename,
-                size: snap.size,
-                isObjectUrl: false,
-              });
-
-              const a = document.createElement("a");
-              a.href = fileHref;
-              a.download = snap.filename;
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-              resolve();
-            } else if (snap.state === "error") {
-              stopPolling();
-              activePlaylistJobRef.current = null;
-              reject(new Error(snap.error || "Playlist download failed."));
-            } else if (snap.state === "cancelled") {
-              stopPolling();
-              activePlaylistJobRef.current = null;
-              resolve();
-            }
-          } catch (pollErr) {
-            stopPolling();
-            reject(pollErr);
-          }
-        };
-
-        void checkStatus();
-        pollTimerRef.current = setInterval(() => {
-          void checkStatus();
-        }, 1000);
-      });
+          const a = document.createElement("a");
+          a.href = fileHref;
+          a.download = snap.filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Playlist download failed.");
+      if (!signal.aborted) setError(err instanceof Error ? err.message : "Playlist download failed.");
     } finally {
-      stopPolling();
-      setPlaylistProgress(null);
-      setDownloading(false);
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+        activePlaylistJobRef.current = null;
+        setPlaylistProgress(null);
+        setDownloading(false);
+      }
     }
   }
 
@@ -779,6 +541,7 @@ export default function HomePage() {
 
     try {
       const targetUrl = targetMode === "direct" && info.directUrl ? info.directUrl : fetchedUrl;
+      const apiBase = await getApiBase(targetUrl, controller.signal);
       const params = new URLSearchParams({
         url: targetUrl,
         mode: targetMode,
@@ -788,9 +551,9 @@ export default function HomePage() {
       if (trimmedStart) params.set("clipStart", trimmedStart);
       if (trimmedEnd) params.set("clipEnd", trimmedEnd);
 
-      // Fast zero-buffering path on dedicated/local engines
-      if (!isServerlessBackend) {
-        const prepRes = await fetchWithFailover("/api/download", {
+      // Fast zero-buffering path on dedicated/local servers
+      if (apiBase !== ENV_API_BASE || !isServerlessBackend) {
+        const prepRes = await fetchApi("/api/download", apiBase, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -798,7 +561,6 @@ export default function HomePage() {
             mode: targetMode,
             quality,
             title: info.title,
-            cookiesText: savedCookiesTxt || undefined,
             clipStart: trimmedStart || undefined,
             clipEnd: trimmedEnd || undefined,
             prepareOnly: true,
@@ -813,9 +575,10 @@ export default function HomePage() {
           throw new Error(apiError || `Download failed (HTTP ${prepRes.status}).`);
         }
 
-        const fileHref = buildApiUrl(`/api/download?token=${encodeURIComponent(prepData.token)}`);
+        const fileHref = `${apiBase}/api/download?token=${encodeURIComponent(prepData.token)}`;
         const filename = typeof prepData.filename === "string" ? prepData.filename : "download";
         const size = typeof prepData.size === "number" ? prepData.size : 0;
+        await verifyPreparedFile(fileHref, size, controller.signal);
 
         setReadyFile({
           downloadHref: fileHref,
@@ -833,39 +596,21 @@ export default function HomePage() {
         return;
       }
 
-      const res = savedCookiesTxt
-        ? await fetchWithFailover("/api/download", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              url: targetUrl,
-              mode: targetMode,
-              quality,
-              title: info.title,
-              cookiesText: savedCookiesTxt,
-              clipStart: trimmedStart || undefined,
-              clipEnd: trimmedEnd || undefined,
-            }),
-            signal: controller.signal,
-          })
-        : await fetchWithFailover(`/api/download?${params.toString()}`, {
-            signal: controller.signal,
-          });
+      const res = await fetchApi(`/api/download?${params.toString()}`, apiBase, {
+        signal: controller.signal,
+      });
       if (!res.ok) {
         if (res.status === 413) {
-          // For direct files over 4.5 MB on Vercel, open original directUrl directly
           if (targetMode === "direct" && info.directUrl) {
             window.open(info.directUrl, "_blank", "noopener,noreferrer");
             return;
           }
           throw new Error(
-            "File exceeds Vercel's 4.5 MB serverless limit. Use Clip Trim for a shorter segment, or connect a Tunnel (`npm run tunnel`) / Docker backend in Engine Settings.",
+            "File exceeds Vercel's 4.5 MB serverless response limit. Use Trim Clip for a shorter segment, or run LinkDrop locally on http://localhost:3005.",
           );
         }
         if (res.status === 504) {
-          throw new Error(
-            "Download timed out on serverless host. Connect a Tunnel (`npm run tunnel`) or Docker backend via Engine Settings.",
-          );
+          throw new Error("Download timed out on serverless host.");
         }
         const rawErr = await res.text();
         const body = parseJsonSafe(rawErr);
@@ -978,141 +723,15 @@ export default function HomePage() {
             <span className="text-base font-bold tracking-tight text-white sm:text-lg">LinkDrop</span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowEngineModal((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.08] hover:text-white"
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  engineReady === false
-                    ? "bg-amber-400"
-                    : isServerlessBackend
-                      ? "bg-sky-400"
-                      : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
-                }`}
-              />
-              <Server className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-              <span>{engineLabel}</span>
-              {savedCookiesTxt && (
-                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                  Cookies
-                </span>
-              )}
-            </button>
-
-            <Link
-              href="/terms"
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-              <span className="hidden sm:inline">Terms &amp; Copyright</span>
-              <span className="sm:hidden">Terms</span>
-            </Link>
-          </div>
+          <Link
+            href="/terms"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+            <span className="hidden sm:inline">Terms &amp; Copyright</span>
+            <span className="sm:hidden">Terms</span>
+          </Link>
         </div>
-
-        {/* Collapsible Engine & Cloud Cookies Drawer */}
-        {showEngineModal && (
-          <div className="border-t border-white/[0.08] bg-zinc-950/95 px-4 py-4 backdrop-blur-xl sm:px-6">
-            <div className="mx-auto max-w-2xl space-y-4">
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-bold text-white">
-                  Live Cloud Settings (YouTube Cookies &amp; Shareable Engine Link)
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setShowEngineModal(false)}
-                  className="text-xs text-zinc-400 hover:text-white"
-                >
-                  Close
-                </button>
-              </div>
-
-              {/* 1-Click cookies.txt Upload for Vercel / Cloud Servers */}
-              <div className="rounded-xl border border-white/10 bg-zinc-900/80 p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <p className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
-                      <KeyRound className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                      <span>1. Fix YouTube Cloud IP Block (cookies.txt)</span>
-                    </p>
-                    <p className="text-[11px] text-zinc-400">
-                      Export YouTube cookies using a &ldquo;Get cookies.txt LOCALLY&rdquo; browser
-                      extension and upload here (kept privately in your browser).
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-emerald-500">
-                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{savedCookiesTxt ? "Replace cookies.txt" : "Upload cookies.txt"}</span>
-                      <input
-                        type="file"
-                        accept=".txt,text/plain"
-                        onChange={(e) => void handleCookiesFileUpload(e)}
-                        className="hidden"
-                      />
-                    </label>
-                    {savedCookiesTxt && (
-                      <button
-                        type="button"
-                        onClick={handleClearCookies}
-                        className="rounded-lg border border-white/15 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/10"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Dedicated Backend URL + 1-Click Shareable Vercel Link */}
-              <form onSubmit={handleSaveEngineUrl} className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-zinc-300">
-                    2. Dedicated Backend URL (for &gt;4.5 MB HD videos &amp; full playlists)
-                  </p>
-                  {(engineInput.trim() || apiBase) && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyShareableVercelLink()}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-400 transition hover:text-indigo-300"
-                    >
-                      {copiedShareLink ? (
-                        <>
-                          <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
-                          <span className="text-emerald-300">Copied Shareable Vercel Link!</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" aria-hidden="true" />
-                          <span>Copy Shareable Vercel Link</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <input
-                    type="text"
-                    value={engineInput}
-                    onChange={(e) => setEngineInput(e.target.value)}
-                    placeholder="https://your-docker-server-or-tunnel.trycloudflare.com (empty for default)"
-                    className="flex-1 rounded-xl border border-white/15 bg-zinc-900 px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-indigo-500"
-                  >
-                    Save Engine
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
       </header>
 
       {/* Main Content */}
