@@ -441,7 +441,9 @@ export default function HomePage() {
     });
 
     try {
-      let apiBase = await getApiBase(fetchedUrl, signal);
+      // Pin playlist jobs to the backend that created them. Job state is in-memory on that
+      // server, so failover to a different backend would orphan the job and break polling.
+      const apiBase = await getApiBase(fetchedUrl, signal);
       const playlistItemsParam =
         selectedTrackIndices.length > 0 ? selectedTrackIndices.join(",") : undefined;
 
@@ -473,15 +475,24 @@ export default function HomePage() {
       activePlaylistJobRef.current = { id: jobId, apiBase };
 
       const statusPath = `/api/playlist?jobId=${encodeURIComponent(jobId)}`;
+      let pollFailures = 0;
       while (!signal.aborted) {
-        const pollRes = await fetchApi(statusPath, apiBase, { signal }).catch(async (error: unknown) => {
+        let pollRes: Response;
+        try {
+          pollRes = await fetchApi(statusPath, apiBase, { signal });
+          pollFailures = 0;
+        } catch (error: unknown) {
           signal.throwIfAborted();
-          const nextBase = await getApiBase(fetchedUrl, signal);
-          if (nextBase === apiBase) throw error;
-          apiBase = nextBase;
-          activePlaylistJobRef.current = { id: jobId, apiBase };
-          return fetchApi(statusPath, apiBase, { signal });
-        });
+          pollFailures += 1;
+          if (pollFailures >= 3) {
+            throw new Error(
+              "Lost connection to the playlist download server. The playlist job may still be running there; please restart the download.",
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
+
         const snap = parseJsonSafe(await pollRes.text()) as unknown as PlaylistJobProgress | null;
         signal.throwIfAborted();
         if (!pollRes.ok || !snap) {
