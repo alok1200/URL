@@ -210,13 +210,23 @@ export default function HomePage() {
 
   const fetchApi = useCallback(
     async (path: string, apiBase: string, init?: RequestInit): Promise<Response> => {
+      const tryFetch = (base: string) => fetch(`${base}${path}`, init);
       try {
-        return await fetch(`${apiBase}${path}`, init);
+        return await tryFetch(apiBase);
       } catch (firstErr) {
-        if (init?.signal?.aborted || init?.method === "POST") throw firstErr;
+        if (init?.signal?.aborted) throw firstErr;
+        if (apiBase !== ENV_API_BASE && !init?.signal?.aborted) {
+          // Dedicated YouTube backend (e.g. Cloudflare tunnel) may be stale/down; fall back.
+          try {
+            return await tryFetch(ENV_API_BASE);
+          } catch {
+            // Fall through to the user-facing error/retry below.
+          }
+        }
+        if (init?.method === "POST") throw firstErr;
         await new Promise((r) => setTimeout(r, 700));
         try {
-          return await fetch(`${apiBase}${path}`, init);
+          return await tryFetch(apiBase);
         } catch (retryError) {
           if (apiBase !== ENV_API_BASE && !init?.signal?.aborted) {
             throw new Error("The YouTube download server is temporarily unavailable. Please try again later.");
