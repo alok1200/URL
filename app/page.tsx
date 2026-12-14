@@ -1152,7 +1152,7 @@ export default function HomePage() {
             )}
 
             {/* Available Playlist Tracks with Search Filter & Checkboxes */}
-            {info.isPlaylist && info.entries && info.entries.length > 0 && (
+            {info.isPlaylist && (
               <div className="border-t border-white/[0.08] bg-zinc-950/35 px-5 py-3.5 sm:px-6">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
@@ -1162,7 +1162,9 @@ export default function HomePage() {
                   >
                     <ListVideo className="h-4 w-4 text-zinc-400" aria-hidden="true" />
                     <span>
-                      Available Tracks ({selectedCount} of {info.entries.length} selected)
+                      {totalAvailableTracks > 0
+                        ? `Available Tracks (${selectedCount} of ${totalAvailableTracks} selected)`
+                        : "Playlist Tracks (0 available)"}
                     </span>
                     {showTracks ? (
                       <ChevronUp className="h-4 w-4 text-zinc-400" aria-hidden="true" />
@@ -1171,77 +1173,88 @@ export default function HomePage() {
                     )}
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={downloading}
-                    onClick={() => {
-                      if (selectedTrackIndices.length === info.entries!.length) {
-                        setSelectedTrackIndices([]);
-                      } else {
-                        setSelectedTrackIndices(info.entries!.map((e) => e.index));
-                      }
-                    }}
-                    className="text-xs font-semibold text-indigo-400 transition hover:text-indigo-300 disabled:opacity-50"
-                  >
-                    {selectedTrackIndices.length === info.entries.length
-                      ? "Deselect All"
-                      : "Select All Available"}
-                  </button>
+                  {totalAvailableTracks > 0 && (
+                    <button
+                      type="button"
+                      disabled={downloading}
+                      onClick={() => {
+                        if (selectedTrackIndices.length === info.entries!.length) {
+                          setSelectedTrackIndices([]);
+                        } else {
+                          setSelectedTrackIndices(info.entries!.map((e) => e.index));
+                        }
+                      }}
+                      className="text-xs font-semibold text-indigo-400 transition hover:text-indigo-300 disabled:opacity-50"
+                    >
+                      {selectedTrackIndices.length === info.entries!.length
+                        ? "Deselect All"
+                        : "Select All Available"}
+                    </button>
+                  )}
                 </div>
 
                 {showTracks && (
                   <div className="mt-3 space-y-2.5">
-                    {info.entries.length > 5 && (
-                      <div className="relative flex items-center">
-                        <Search
-                          className="left-3 absolute h-3.5 w-3.5 text-zinc-500"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          value={trackFilter}
-                          onChange={(e) => setTrackFilter(e.target.value)}
-                          placeholder="Filter playlist tracks..."
-                          className="w-full rounded-xl border border-white/10 bg-zinc-900/90 py-1.5 pl-8 pr-3 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
-                    )}
+                    {totalAvailableTracks === 0 ? (
+                      <p className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200">
+                        No downloadable tracks are available in this playlist link. Only content from this
+                        link is shown.
+                      </p>
+                    ) : (
+                      <>
+                        {info.entries && info.entries.length > 5 && (
+                          <div className="relative flex items-center">
+                            <Search
+                              className="left-3 absolute h-3.5 w-3.5 text-zinc-500"
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="text"
+                              value={trackFilter}
+                              onChange={(e) => setTrackFilter(e.target.value)}
+                              placeholder="Filter playlist tracks..."
+                              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 py-1.5 pl-8 pr-3 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                        )}
 
-                    <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
-                      {filteredEntries.map((entry) => {
-                        const d = formatDuration(entry.duration);
-                        const checked = selectedTrackIndices.includes(entry.index);
-                        return (
-                          <label
-                            key={`${entry.index}-${entry.id}`}
-                            className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs transition ${
-                              checked
-                                ? "border-white/10 bg-white/[0.04] text-zinc-100"
-                                : "border-white/[0.03] bg-transparent text-zinc-500"
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={downloading}
-                                onChange={() => toggleTrackIndex(entry.index)}
-                                className="h-3.5 w-3.5 rounded accent-indigo-500"
-                              />
-                              <span className="w-7 shrink-0 font-mono text-[11px] text-zinc-500 tabular-nums">
-                                {String(entry.index).padStart(3, "0")}
-                              </span>
-                              <span className="truncate font-medium">{entry.title}</span>
-                            </div>
-                            {d && (
-                              <span className="shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums">
-                                {d}
-                              </span>
-                            )}
-                          </label>
-                        );
-                      })}
-                    </div>
+                        <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
+                          {filteredEntries.map((entry) => {
+                            const d = formatDuration(entry.duration);
+                            const checked = selectedTrackIndices.includes(entry.index);
+                            return (
+                              <label
+                                key={`${entry.index}-${entry.id}`}
+                                className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs transition ${
+                                  checked
+                                    ? "border-white/10 bg-white/[0.04] text-zinc-100"
+                                    : "border-white/[0.03] bg-transparent text-zinc-500"
+                                }`}
+                              >
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={downloading}
+                                    onChange={() => toggleTrackIndex(entry.index)}
+                                    className="h-3.5 w-3.5 rounded accent-indigo-500"
+                                  />
+                                  <span className="w-7 shrink-0 font-mono text-[11px] text-zinc-500 tabular-nums">
+                                    {String(entry.index).padStart(3, "0")}
+                                  </span>
+                                  <span className="truncate font-medium">{entry.title}</span>
+                                </div>
+                                {d && (
+                                  <span className="shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums">
+                                    {d}
+                                  </span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>

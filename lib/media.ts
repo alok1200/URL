@@ -1031,23 +1031,19 @@ async function fetchMediaInfoInternal(
         });
       });
 
-      if (entries.length === 0 || !firstPlayable) {
-        throw new Error("No available public tracks were found in this playlist.");
-      }
-
       // Await the concurrent sample stream probe for real playlist resolutions
       const probed = await sampleProbePromise;
-      const hasVideo = probed ? probed.hasVideo : true;
-      const hasAudio = probed ? probed.hasAudio : true;
+      const hasVideo = probed ? probed.hasVideo : entries.length > 0;
+      const hasAudio = probed ? probed.hasAudio : entries.length > 0;
       const videoQualities = probed ? probed.videoQualities : [];
-      const audioBitrates = probed ? probed.audioBitrates : [...ALLOWED_AUDIO_BITRATES];
+      const audioBitrates = probed ? probed.audioBitrates : (entries.length > 0 ? [...ALLOWED_AUDIO_BITRATES] : []);
 
       const totalDuration = entries.reduce(
         (acc, item) => (item.duration && item.duration > 0 ? acc + item.duration : acc),
         0,
       );
 
-      const thumb = pickBestThumbnail(parsed) || pickBestThumbnail(firstPlayable);
+      const thumb = pickBestThumbnail(parsed) || pickBestThumbnail(firstPlayable || undefined);
 
       return {
         title: parsed.title || "Playlist",
