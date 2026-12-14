@@ -141,13 +141,16 @@ const STORAGE_HISTORY_KEY = "linkdrop_recent_history";
 
 async function getApiBase(mediaUrl: string, signal?: AbortSignal): Promise<string> {
   if (!isYouTubeMediaUrl(mediaUrl)) return ENV_API_BASE;
-  const timeout = AbortSignal.timeout(5000);
-  const response = await fetch("/api/backend", { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-  if (!response.ok) {
-    throw new Error("The YouTube download server is temporarily unavailable. Try again in a moment.");
+  const fallback = YOUTUBE_API_BASE || ENV_API_BASE;
+  try {
+    const timeout = AbortSignal.timeout(5000);
+    const response = await fetch("/api/backend", { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response.ok) return fallback;
+    const config = await response.json() as { youtubeApiBase: string | null };
+    return config.youtubeApiBase ?? fallback;
+  } catch {
+    return fallback;
   }
-  const config = await response.json() as { youtubeApiBase: string | null };
-  return config.youtubeApiBase ?? (YOUTUBE_API_BASE || ENV_API_BASE);
 }
 
 async function verifyPreparedFile(href: string, size: number, signal?: AbortSignal) {
